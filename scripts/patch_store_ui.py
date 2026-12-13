@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Applies v1.4.1 Play Store Material 3 bottom-nav active/inactive icons & strict Apps/Games separation."""
+"""Applies v1.4.1–v1.4.2 Play Store Material 3 nav icons, strict Apps/Games separation & Update Release flow."""
 from pathlib import Path
 import sys
 
@@ -308,5 +308,217 @@ if old_charts in src:
 elif 'val tabApps = StoreCatalog.allApps().filter { it.tab == primaryTab }' not in src:
     raise RuntimeError("Could not find renderTopChartsView block")
 
+# 4. Dedicated "Update" Release Flow in Developer Console (My Apps)
+old_var = '    private var uploadEditAppId: String? = null'
+new_var = '''    private var uploadEditAppId: String? = null
+    private var uploadUpdateMode = false
+    private var uploadPreviousVersion = ""'''
+if old_var in src and 'private var uploadUpdateMode' not in src:
+    src = src.replace(old_var, new_var, 1)
+
+old_edit_btn = '''            val editBtn = TextView(this).apply {
+                text = "Edit"
+                setTextColor(cPlayGreen())
+                textSize = 12f
+                typeface = Typeface.DEFAULT_BOLD
+                background = rippleRounded(cPlayTonal(), 14)
+                setPadding(dp(12), dp(6), dp(12), dp(6))
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    marginEnd = dp(8)
+                }
+                setOnClickListener { openUploadSheet(app) }
+            }
+            bar.addView(editBtn)'''
+
+new_edit_btn = '''            val updateBtn = TextView(this).apply {
+                text = "Update"
+                setTextColor(Color.WHITE)
+                textSize = 12f
+                typeface = Typeface.DEFAULT_BOLD
+                background = rippleRounded(cPlayGreen(), 14)
+                setPadding(dp(12), dp(6), dp(12), dp(6))
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    marginEnd = dp(8)
+                }
+                setOnClickListener { openUploadSheet(app, isReleaseUpdate = true) }
+            }
+            bar.addView(updateBtn)
+
+            val editBtn = TextView(this).apply {
+                text = "Edit"
+                setTextColor(cPlayGreen())
+                textSize = 12f
+                typeface = Typeface.DEFAULT_BOLD
+                background = rippleRounded(cPlayTonal(), 14)
+                setPadding(dp(12), dp(6), dp(12), dp(6))
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    marginEnd = dp(8)
+                }
+                setOnClickListener { openUploadSheet(app, isReleaseUpdate = false) }
+            }
+            bar.addView(editBtn)'''
+
+if old_edit_btn in src:
+    src = src.replace(old_edit_btn, new_edit_btn, 1)
+elif 'val updateBtn = TextView(this)' not in src:
+    raise RuntimeError("Could not find editBtn block in renderMyAppsList")
+
+old_open_sheet = '''    private fun openUploadSheet(editingApp: StoreApp?) {
+        uploadSheetOpen = true
+        uploadBusy = false
+        uploadStatusText = ""
+        uploadStagedApk = null
+        uploadApkSizeBytes = 0L
+        uploadIconBitmap = null
+        uploadShotUris.clear()
+        uploadExistingShotUrls.clear()
+
+        if (editingApp != null) {
+            val live = StoreCatalog.getCached(editingApp.id)
+            uploadEditAppId = editingApp.id
+            uploadName = editingApp.name
+            uploadPackage = editingApp.candidatePackages.firstOrNull() ?: ""
+            uploadVersion = live?.versionTag ?: "v1.0.0"
+            uploadTab = editingApp.tab
+            uploadCategory = editingApp.category
+            uploadSummary = editingApp.summary
+            uploadWhatsNew = live?.whatsNew ?: ""
+            uploadExistingIconUrl = editingApp.remoteIconUrl ?: ""
+            uploadExistingShotUrls.addAll(live?.screenshotUrls.orEmpty())
+            uploadExternalLink = when {
+                editingApp.repoOwner.isNotBlank() && editingApp.repoName.isNotBlank() -> "${editingApp.repoOwner}/${editingApp.repoName}"
+                !live?.apkDownloadUrl.isNullOrBlank() -> live?.apkDownloadUrl ?: ""
+                else -> ""
+            }
+            uploadSourceMode = if (uploadExternalLink.isNotBlank()) "link" else "apk"
+        } else {
+            uploadEditAppId = null
+            uploadName = ""
+            uploadPackage = ""
+            uploadVersion = "v1.0.0"
+            uploadTab = "apps"
+            uploadCategory = "Tools"
+            uploadSummary = ""
+            uploadWhatsNew = ""
+            uploadExternalLink = ""
+            uploadExistingIconUrl = ""
+            uploadSourceMode = "apk"
+        }'''
+
+new_open_sheet = '''    private fun openUploadSheet(editingApp: StoreApp?, isReleaseUpdate: Boolean = false) {
+        uploadSheetOpen = true
+        uploadBusy = false
+        uploadStatusText = ""
+        uploadStagedApk = null
+        uploadApkSizeBytes = 0L
+        uploadIconBitmap = null
+        uploadShotUris.clear()
+        uploadExistingShotUrls.clear()
+
+        if (editingApp != null) {
+            val live = StoreCatalog.getCached(editingApp.id)
+            uploadEditAppId = editingApp.id
+            uploadUpdateMode = isReleaseUpdate
+            uploadPreviousVersion = live?.versionTag ?: "v1.0.0"
+            uploadName = editingApp.name
+            uploadPackage = editingApp.candidatePackages.firstOrNull() ?: ""
+            uploadVersion = live?.versionTag ?: "v1.0.0"
+            uploadTab = editingApp.tab
+            uploadCategory = editingApp.category
+            uploadSummary = editingApp.summary
+            uploadWhatsNew = if (isReleaseUpdate) "" else (live?.whatsNew ?: "")
+            uploadExistingIconUrl = editingApp.remoteIconUrl ?: ""
+            uploadExistingShotUrls.addAll(live?.screenshotUrls.orEmpty())
+            uploadExternalLink = when {
+                editingApp.repoOwner.isNotBlank() && editingApp.repoName.isNotBlank() -> "${editingApp.repoOwner}/${editingApp.repoName}"
+                !live?.apkDownloadUrl.isNullOrBlank() -> live?.apkDownloadUrl ?: ""
+                else -> ""
+            }
+            uploadSourceMode = if (isReleaseUpdate) "apk" else if (uploadExternalLink.isNotBlank()) "link" else "apk"
+        } else {
+            uploadEditAppId = null
+            uploadUpdateMode = false
+            uploadPreviousVersion = ""
+            uploadName = ""
+            uploadPackage = ""
+            uploadVersion = "v1.0.0"
+            uploadTab = "apps"
+            uploadCategory = "Tools"
+            uploadSummary = ""
+            uploadWhatsNew = ""
+            uploadExternalLink = ""
+            uploadExistingIconUrl = ""
+            uploadSourceMode = "apk"
+        }'''
+
+if old_open_sheet in src:
+    src = src.replace(old_open_sheet, new_open_sheet, 1)
+elif 'isReleaseUpdate: Boolean = false' not in src:
+    raise RuntimeError("Could not find openUploadSheet block")
+
+old_overlay_start = '''    private fun renderUploadOverlay() {
+        uploadBody.removeAllViews()
+
+        // Source Mode Toggle: Upload APK from Phone | GitHub / Direct URL'''
+
+new_overlay_start = '''    private fun renderUploadOverlay() {
+        uploadBody.removeAllViews()
+
+        if (uploadUpdateMode) {
+            val banner = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                background = roundedBg(cPlayTonal(), 14)
+                setPadding(dp(14), dp(12), dp(14), dp(12))
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = dp(12)
+                }
+            }
+            banner.addView(TextView(this).apply {
+                text = "Push Update · $uploadName"
+                setTextColor(cPlayTonalText())
+                textSize = 14f
+                typeface = Typeface.DEFAULT_BOLD
+            })
+            banner.addView(TextView(this).apply {
+                text = "Current live: $uploadPreviousVersion  →  New: $uploadVersion\\nPick the new .apk below; the old release file on the server is deleted automatically."
+                setTextColor(cText())
+                textSize = 12f
+                setPadding(0, dp(4), 0, 0)
+            })
+            uploadBody.addView(banner)
+        }
+
+        // Source Mode Toggle: Upload APK from Phone | GitHub / Direct URL'''
+
+if old_overlay_start in src:
+    src = src.replace(old_overlay_start, new_overlay_start, 1)
+elif 'if (uploadUpdateMode)' not in src:
+    raise RuntimeError("Could not find renderUploadOverlay start")
+
+old_pub_btn = 'text = if (uploadBusy) uploadStatusText.ifBlank { "Publishing..." } else if (uploadEditAppId != null) "Save & Update Listing" else "Publish to Xcluice Play"'
+new_pub_btn = 'text = if (uploadBusy) uploadStatusText.ifBlank { "Publishing..." } else if (uploadUpdateMode) "Publish Update & Replace Old Release" else if (uploadEditAppId != null) "Save & Update Listing" else "Publish to Xcluice Play"'
+if old_pub_btn in src:
+    src = src.replace(old_pub_btn, new_pub_btn, 1)
+
+old_submit_check = '''        if (uploadSourceMode == "apk" && uploadStagedApk == null && uploadExternalLink.isBlank()) {
+            Toast.makeText(this, "Choose an .apk file from your phone first", Toast.LENGTH_SHORT).show()
+            return
+        }'''
+new_submit_check = '''        if (uploadUpdateMode && uploadSourceMode == "apk" && uploadStagedApk == null) {
+            Toast.makeText(this, "Choose the new .apk file from your phone to publish this update", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (uploadSourceMode == "apk" && uploadStagedApk == null && uploadExternalLink.isBlank()) {
+            Toast.makeText(this, "Choose an .apk file from your phone first", Toast.LENGTH_SHORT).show()
+            return
+        }'''
+if old_submit_check in src and 'if (uploadUpdateMode && uploadSourceMode == "apk"' not in src:
+    src = src.replace(old_submit_check, new_submit_check, 1)
+
+old_toast = 'Toast.makeText(this, "${uploadName.trim()} published live to Xcluice Play!", Toast.LENGTH_LONG).show()'
+new_toast = 'Toast.makeText(this, if (uploadUpdateMode) "${uploadName.trim()} updated to $uploadVersion (old release removed)!" else "${uploadName.trim()} published live to Xcluice Play!", Toast.LENGTH_LONG).show()'
+if old_toast in src:
+    src = src.replace(old_toast, new_toast, 1)
+
 target.write_text(src, encoding="utf-8")
-print("patch_store_ui.py applied cleanly to", target)
+print("patch_store_ui.py (v1.4.2) applied cleanly to", target)

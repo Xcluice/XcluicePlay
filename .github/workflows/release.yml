@@ -55,9 +55,9 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.4.1' }}
-          name: Xcluice Play ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.4.1' }}
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.4.2' }}
+          name: Xcluice Play ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.4.2' }}
           body: |
-            - Updated bottom navigation bar with Play Store Material 3 rounded icons (outlined when unselected, filled inside the active pill when selected)
-            - Separated Apps and Games cleanly so games no longer appear on the Apps screen or Apps Top Charts
+            - Added dedicated Update button on every published app in Me -> My Apps to push new APK releases with fresh What's New notes
+            - Backend automatically deletes the old release APK (plus replaced icons/screenshots) from storage whenever you push an update or delete an app
           files: XcluicePlay-release.apk
