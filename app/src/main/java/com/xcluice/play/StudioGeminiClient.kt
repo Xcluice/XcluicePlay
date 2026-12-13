@@ -118,13 +118,6 @@ object StudioGeminiClient {
     fun resetSession(activity: Activity) {
         apiHistory.clear()
         activeInFlight.set(false)
-        mainHandler.post {
-            val wv = hiddenWebViewRef?.get()
-            if (wv != null) {
-                hiddenPageReady = false
-                wv.loadUrl(GEMINI_APP_URL)
-            }
-        }
     }
 
     private fun destroyHiddenWebView() {
@@ -141,7 +134,7 @@ object StudioGeminiClient {
         }
     }
 
-    /** One-time modal Google Sign-In sheet using the user's real device User-Agent. */
+    /** One-time modal Google Sign-In sheet using the user's real device User-Agent and vector icons. */
     @SuppressLint("SetJavaScriptEnabled")
     fun showGoogleSignInDialog(activity: Activity, isDark: Boolean, onSignedIn: () -> Unit) {
         val dialog = Dialog(activity, android.R.style.Theme_Material_NoActionBar)
@@ -149,6 +142,7 @@ object StudioGeminiClient {
 
         val bg = if (isDark) 0xFF111110.toInt() else 0xFFF7F6F2.toInt()
         val textCol = if (isDark) 0xFFECEAE4.toInt() else 0xFF1C1B18.toInt()
+        val cCoral = if (isDark) 0xFFD97757.toInt() else 0xFFC56141.toInt()
         val d = activity.resources.displayMetrics.density
         fun dp(v: Int) = (v * d).toInt()
 
@@ -167,26 +161,31 @@ object StudioGeminiClient {
             setPadding(dp(12), dp(12), dp(12), dp(12))
             setBackgroundColor(bg)
         }
-        val closeBtn = TextView(activity).apply {
-            text = "✕"
-            textSize = 18f
-            setTextColor(textCol)
-            setPadding(dp(8), dp(4), dp(12), dp(4))
+        val closeBtn = LinearLayout(activity).apply {
+            gravity = Gravity.CENTER
+            setPadding(dp(6), dp(6), dp(10), dp(6))
+            addView(StudioIcons.view(activity, StudioIcons.Kind.CLOSE, 18, textCol))
             setOnClickListener { dialog.dismiss() }
         }
-        val titleTv = TextView(activity).apply {
-            text = "✳ Connect Google Gemini"
-            textSize = 15.5f
-            typeface = Typeface.MONOSPACE
-            setTextColor(textCol)
+        val titleRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            addView(StudioIcons.view(activity, StudioIcons.Kind.SPARKLE, 15, cCoral))
+            addView(TextView(activity).apply {
+                text = "Connect Google Gemini"
+                textSize = 15.5f
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(textCol)
+                setPadding(dp(8), 0, 0, 0)
+            })
         }
         val spinner = ProgressBar(activity).apply {
             layoutParams = LinearLayout.LayoutParams(dp(20), dp(20))
             isIndeterminate = true
         }
         topBar.addView(closeBtn)
-        topBar.addView(titleTv)
+        topBar.addView(titleRow)
         topBar.addView(spinner)
         root.addView(topBar)
 
@@ -253,15 +252,12 @@ object StudioGeminiClient {
         } catch (_: Exception) {
         }
 
-        val d = activity.resources.displayMetrics.density
         val ua = getDeviceUserAgent(activity)
         val wv = WebView(activity).apply {
-            // Normal mobile viewport translated offscreen so gemini.google.com renders its full DOM cleanly
-            layoutParams = FrameLayout.LayoutParams((360 * d).toInt(), (640 * d).toInt())
-            translationX = -20000f
-            alpha = 0f
+            // Keep 1x1px ON-SCREEN with alpha 0.01f (not 0f / offscreen) so Chromium never throttles JS/fetch!
+            layoutParams = FrameLayout.LayoutParams(1, 1)
+            alpha = 0.01f
             isFocusable = false
-            isFocusableInTouchMode = false
             isClickable = false
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
@@ -280,7 +276,7 @@ object StudioGeminiClient {
                         if (activeInFlight.compareAndSet(true, false)) {
                             pendingRun = null
                             mainHandler.post {
-                                errCb?.invoke("Google session expired — tap 'connect' at top right to sign in again.")
+                                errCb?.invoke("Google session expired — tap Connect at top right to sign in again.")
                             }
                         }
                         return
@@ -290,7 +286,7 @@ object StudioGeminiClient {
                         val run = pendingRun
                         if (run != null) {
                             pendingRun = null
-                            mainHandler.postDelayed({ run() }, 600L)
+                            mainHandler.postDelayed({ run() }, 300L)
                         }
                     }
                 }
@@ -299,7 +295,7 @@ object StudioGeminiClient {
         }
 
         val contentRoot = activity.window?.decorView?.findViewById<ViewGroup>(android.R.id.content)
-        contentRoot?.addView(wv)
+        contentRoot?.addView(wv, 0)
         hiddenWebViewRef = WeakReference(wv)
         hiddenHostRef = WeakReference(activity)
         hiddenPageReady = false
@@ -315,10 +311,10 @@ object StudioGeminiClient {
         }
 
         @JavascriptInterface
-        fun onDone(text: String) {
+        fun onDone(text: String, cid: String, rid: String, rcid: String) {
             if (!activeInFlight.compareAndSet(true, false)) return
             val cb = activeOnComplete ?: return
-            mainHandler.post { cb(text, StudioGeminiMeta()) }
+            mainHandler.post { cb(text, StudioGeminiMeta(cid = cid, rid = rid, rcid = rcid)) }
         }
 
         @JavascriptInterface
@@ -352,7 +348,7 @@ object StudioGeminiClient {
             val wv = ensureHiddenWebView(activity)
             val dispatch = {
                 if (activeInFlight.get()) {
-                    injectPromptIntoGeminiWebView(wv, prompt)
+                    executeInPageStreamFetch(wv, prompt, meta)
                 }
             }
             if (hiddenPageReady && (wv.url ?: "").contains("gemini.google.com")) {
@@ -365,146 +361,146 @@ object StudioGeminiClient {
                 mainHandler.postDelayed({
                     if (pendingRun != null && activeInFlight.compareAndSet(true, false)) {
                         pendingRun = null
-                        onError("Gemini took too long to initialize. Tap 'connect' to sign in again or add a free API key in ⚙.")
+                        onError("Gemini took too long to load. Tap Connect to sign in again or add a free API key in Settings.")
                     }
                 }, 18_000L)
             }
         }
     }
 
-    private fun injectPromptIntoGeminiWebView(wv: WebView, prompt: String) {
-        val quoted = JSONObject.quote(prompt)
+    /**
+     * Runs StreamGenerate via fetch(..., { credentials: 'include' }) INSIDE the authenticated
+     * gemini.google.com WebView using live window.WIZ_global_data tokens and minimal 3-item payload.
+     * - Zero DOM/focus/Quill fragility (never hangs on "Thinking...")
+     * - Full browser cookies, sec-ch-ua, and live SNlM0e token (eliminates HTTP 400)
+     */
+    private fun executeInPageStreamFetch(wv: WebView, prompt: String, meta: StudioGeminiMeta) {
+        val qPrompt = JSONObject.quote(prompt)
+        val qCid = JSONObject.quote(meta.cid)
+        val qRid = JSONObject.quote(meta.rid)
+        val qRcid = JSONObject.quote(meta.rcid)
+
         val js = """
-            (function() {
+            (async function() {
               try {
-                if (window.__xcluiceTimer) { clearInterval(window.__xcluiceTimer); window.__xcluiceTimer = null; }
                 if (location.href.indexOf('accounts.google.com') !== -1) {
-                  XcluiceStudioBridge.onError('Google session expired — tap connect to sign in again.');
+                  XcluiceStudioBridge.onError('Google session expired — tap Connect to sign in again.');
                   return;
                 }
-                var promptText = $quoted;
+                var wiz = window.WIZ_global_data || {};
+                var at = wiz.SNlM0e || '';
+                var bl = wiz.cfb2h || '';
+                var sid = wiz.FdrFJe || '';
 
-                function findEditor() {
-                  return document.querySelector('div.ql-editor[contenteditable="true"]')
-                    || document.querySelector('rich-textarea [contenteditable="true"]')
-                    || document.querySelector('[contenteditable="true"][role="textbox"]')
-                    || document.querySelector('textarea');
+                if (!at) {
+                  var html = document.documentElement.innerHTML || '';
+                  var mAt = html.match(/"SNlM0e":"([^"]+)"/);
+                  var mBl = html.match(/"cfb2h":"([^"]+)"/);
+                  var mSid = html.match(/"FdrFJe":"([^"]+)"/);
+                  if (mAt) at = mAt[1];
+                  if (mBl) bl = mBl[1];
+                  if (mSid) sid = mSid[1];
                 }
 
-                function findResponses() {
-                  var list = document.querySelectorAll('model-response');
-                  if (list.length > 0) return list;
-                  list = document.querySelectorAll('message-content');
-                  if (list.length > 0) return list;
-                  return document.querySelectorAll('.model-response-text');
+                if (!at) {
+                  XcluiceStudioBridge.onError('Not signed in to Google Gemini — tap Connect at top right.');
+                  return;
                 }
 
-                function extractMarkdown(el) {
-                  if (!el) return '';
-                  var clone = el.cloneNode(true);
-                  var blocks = clone.querySelectorAll('code-block, pre');
-                  for (var i = 0; i < blocks.length; i++) {
-                    var b = blocks[i];
-                    if (b.tagName === 'PRE' && b.closest('code-block')) continue;
-                    var codeEl = b.querySelector('code') || b.querySelector('pre') || b;
-                    var rawCode = (codeEl.innerText || codeEl.textContent || '').trim();
-                    if (rawCode.length > 0) {
-                      var marker = document.createTextNode('\n```kotlin\n' + rawCode + '\n```\n');
-                      b.parentNode.replaceChild(marker, b);
-                    }
-                  }
-                  return (clone.innerText || clone.textContent || '').trim();
+                var promptText = $qPrompt;
+                var cid = $qCid;
+                var rid = $qRid;
+                var rcid = $qRcid;
+
+                var inner = [[promptText], null, [cid, rid, rcid]];
+                var freq = JSON.stringify([null, JSON.stringify(inner)]);
+                var reqId = Math.floor(100000 + Math.random() * 800000);
+                var q = 'hl=en&_reqid=' + reqId + '&rt=c';
+                if (bl) q += '&bl=' + encodeURIComponent(bl);
+                if (sid) q += '&f.sid=' + encodeURIComponent(sid);
+
+                var body = 'at=' + encodeURIComponent(at) + '&f.req=' + encodeURIComponent(freq);
+                var resp = await fetch('/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate?' + q, {
+                  method: 'POST',
+                  credentials: 'include',
+                  headers: {
+                    'Content-Type': 'application/x-www-form-urlencoded;charset=utf-8',
+                    'X-Same-Domain': '1'
+                  },
+                  body: body
+                });
+
+                if (!resp.ok) {
+                  XcluiceStudioBridge.onError('Gemini returned HTTP ' + resp.status + '. Tap Connect to refresh session or add a free Gemini API key in Settings.');
+                  return;
                 }
 
-                function isGenerating() {
-                  return !!(
-                    document.querySelector('button[aria-label*="Stop"]')
-                    || document.querySelector('button.stop-button')
-                    || document.querySelector('mat-icon[fonticon="stop"]')
-                    || document.querySelector('.stop-icon')
-                  );
-                }
+                var latestText = '';
+                var newCid = cid;
+                var newRid = rid;
+                var newRcid = rcid;
 
-                var waitTries = 0;
-                function startWhenReady() {
-                  var editor = findEditor();
-                  if (!editor) {
-                    waitTries++;
-                    if (waitTries > 25) {
-                      XcluiceStudioBridge.onError('Could not find Gemini input box. Tap connect to refresh your Google login.');
-                      return;
-                    }
-                    setTimeout(startWhenReady, 400);
-                    return;
-                  }
-
-                  var prevCount = findResponses().length;
-                  editor.focus();
-                  if (editor.tagName === 'TEXTAREA') {
-                    editor.value = promptText;
-                    editor.dispatchEvent(new Event('input', { bubbles: true }));
-                  } else {
-                    try {
-                      document.execCommand('selectAll', false, null);
-                      document.execCommand('insertText', false, promptText);
-                    } catch (e) {}
-                    if (!editor.innerText || editor.innerText.trim().length < 2) {
-                      editor.textContent = promptText;
-                      editor.dispatchEvent(new InputEvent('input', { bubbles: true, data: promptText, inputType: 'insertText' }));
-                    }
-                  }
-
-                  setTimeout(function() {
-                    var sendBtn = document.querySelector('button.send-button')
-                      || document.querySelector('button[aria-label*="Send"]')
-                      || document.querySelector('button[data-test-id="send-button"]');
-                    if (sendBtn && !sendBtn.disabled) {
-                      sendBtn.click();
-                    } else {
-                      editor.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
-                    }
-
-                    var lastText = '';
-                    var stableTicks = 0;
-                    var totalTicks = 0;
-                    window.__xcluiceTimer = setInterval(function() {
-                      totalTicks++;
-                      var resps = findResponses();
-                      if (resps.length > prevCount) {
-                        var latest = resps[resps.length - 1];
-                        var txt = extractMarkdown(latest);
-                        if (txt.length > 0 && txt !== lastText) {
-                          lastText = txt;
-                          stableTicks = 0;
-                          XcluiceStudioBridge.onChunk(txt);
-                        } else if (txt.length > 0 && !isGenerating()) {
-                          stableTicks++;
-                          if (stableTicks >= 3) {
-                            clearInterval(window.__xcluiceTimer);
-                            window.__xcluiceTimer = null;
-                            XcluiceStudioBridge.onDone(lastText);
-                          }
+                function processLine(line) {
+                  var t = line.trim();
+                  if (!t || t === ")]}'" || /^\d+$/.test(t) || t[0] !== '[') return;
+                  try {
+                    var env = JSON.parse(t);
+                    for (var i = 0; i < env.length; i++) {
+                      var part = env[i];
+                      if (!Array.isArray(part) || typeof part[2] !== 'string') continue;
+                      var pj = JSON.parse(part[2]);
+                      if (Array.isArray(pj[1])) {
+                        if (pj[1][0]) newCid = pj[1][0];
+                        if (pj[1][1]) newRid = pj[1][1];
+                      }
+                      var cands = pj[4];
+                      if (Array.isArray(cands) && cands.length > 0 && Array.isArray(cands[0])) {
+                        var c0 = cands[0];
+                        if (c0[0]) newRcid = c0[0];
+                        var txt = (Array.isArray(c0[1]) && typeof c0[1][0] === 'string') ? c0[1][0] : '';
+                        if (txt.indexOf('googleusercontent.com/card_content/') !== -1 && Array.isArray(c0[22]) && c0[22][0]) {
+                          txt = c0[22][0];
+                        }
+                        txt = txt.replace(/https?:\/\/googleusercontent\.com\/(?:\w+\/)+\d+\n*/g, '').trim();
+                        if (txt && txt !== latestText) {
+                          latestText = txt;
+                          XcluiceStudioBridge.onChunk(latestText);
                         }
                       }
-                      if (totalTicks > 240) {
-                        clearInterval(window.__xcluiceTimer);
-                        window.__xcluiceTimer = null;
-                        if (lastText.length > 0) XcluiceStudioBridge.onDone(lastText);
-                        else XcluiceStudioBridge.onError('Gemini timed out. Try again or add a free Gemini API key in ⚙.');
-                      } else if (totalTicks > 75 && lastText.length === 0 && !isGenerating()) {
-                        clearInterval(window.__xcluiceTimer);
-                        window.__xcluiceTimer = null;
-                        XcluiceStudioBridge.onError('No response from Gemini. Tap connect at top right to refresh your Google sign-in.');
-                      }
-                    }, 400);
-                  }, 250);
+                    }
+                  } catch (e) {}
                 }
-                startWhenReady();
+
+                if (resp.body && resp.body.getReader) {
+                  var reader = resp.body.getReader();
+                  var decoder = new TextDecoder('utf-8');
+                  var buf = '';
+                  while (true) {
+                    var step = await reader.read();
+                    if (step.done) break;
+                    buf += decoder.decode(step.value, { stream: true });
+                    var lines = buf.split('\n');
+                    buf = lines.pop() || '';
+                    for (var k = 0; k < lines.length; k++) processLine(lines[k]);
+                  }
+                  if (buf) processLine(buf);
+                } else {
+                  var full = await resp.text();
+                  var allLines = full.split('\n');
+                  for (var m = 0; m < allLines.length; m++) processLine(allLines[m]);
+                }
+
+                if (latestText) {
+                  XcluiceStudioBridge.onDone(latestText, newCid || '', newRid || '', newRcid || '');
+                } else {
+                  XcluiceStudioBridge.onError('Gemini returned an empty response. Tap Connect to refresh login or use a free Gemini API key in Settings.');
+                }
               } catch (err) {
-                XcluiceStudioBridge.onError('Studio bridge error: ' + err.message);
+                XcluiceStudioBridge.onError('Gemini fetch error: ' + (err && err.message ? err.message : String(err)));
               }
             })();
         """.trimIndent()
+
         wv.evaluateJavascript(js, null)
     }
 

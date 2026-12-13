@@ -1,5 +1,9 @@
 package com.xcluice.play
 
+import android.animation.LayoutTransition
+import android.animation.ObjectAnimator
+import android.animation.ValueAnimator
+import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.Dialog
 import android.content.ClipData
@@ -13,10 +17,13 @@ import android.os.Looper
 import android.text.Editable
 import android.text.TextWatcher
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.Window
 import android.view.WindowManager
+import android.view.animation.DecelerateInterpolator
+import android.view.animation.OvershootInterpolator
 import android.widget.EditText
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
@@ -32,10 +39,9 @@ data class StudioChatMsg(
 
 /**
  * Full-screen agent workspace modeled after open-source OpenCode Web & Claude Code UI:
- * - Pinned top bar with vector Back, project path, connection status dot, New Session, and Settings
- * - Full-height scrollable conversation & collapsible tool-call stream (File Write + Cloud Gradle Build)
- * - Pinned bottom floating composer with inline vector Send/Stop controls
- * - Zero unicode icon glyphs (100% crisp custom vector drawables via StudioIcons)
+ * - Smooth native animations in every part (slide-up entrance, spring press, staggered cards,
+ *   pulsing thinking dots, smooth expand/collapse LayoutTransition, zero-flicker live streaming)
+ * - Crisp Lucide-style vector icons via StudioIcons (zero unicode glyphs)
  */
 object StudioTabController {
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -60,6 +66,8 @@ object StudioTabController {
     private var fullScreenDialog: Dialog? = null
     private var dialogRoot: LinearLayout? = null
     private var dialogScroll: ScrollView? = null
+    private var activeStreamTextView: TextView? = null
+    private var lastAnimatedMsgIndex = -1
     private var autoOpenedOnce = false
 
     private val accentSwatches = listOf(
@@ -76,6 +84,46 @@ object StudioTabController {
         Triple(StudioIcons.Kind.GRID, "Scientific Calculator", "Build a dark scientific calculator with history and haptic feedback"),
         Triple(StudioIcons.Kind.LIST_CHECK, "Daily Habit Tracker", "Build a daily habit tracker with streaks and local persistence")
     )
+
+    @SuppressLint("ClickableViewAccessibility")
+    private fun attachSpringPress(v: View) {
+        v.setOnTouchListener { view, event ->
+            when (event.action) {
+                MotionEvent.ACTION_DOWN -> {
+                    view.animate().scaleX(0.95f).scaleY(0.95f).setDuration(90L)
+                        .setInterpolator(DecelerateInterpolator()).start()
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    view.animate().scaleX(1f).scaleY(1f).setDuration(180L)
+                        .setInterpolator(OvershootInterpolator(1.8f)).start()
+                }
+            }
+            false
+        }
+    }
+
+    private fun animateSlideFadeIn(v: View, delayMs: Long = 0L, dyDp: Float = 14f) {
+        val d = v.resources.displayMetrics.density
+        v.alpha = 0f
+        v.translationY = dyDp * d
+        v.animate()
+            .alpha(1f)
+            .translationY(0f)
+            .setStartDelay(delayMs)
+            .setDuration(240L)
+            .setInterpolator(DecelerateInterpolator(2.0f))
+            .start()
+    }
+
+    private fun startPulseAnim(v: View, delayMs: Long = 0L) {
+        ObjectAnimator.ofFloat(v, View.ALPHA, 0.28f, 1.0f).apply {
+            duration = 560L
+            startDelay = delayMs
+            repeatMode = ValueAnimator.REVERSE
+            repeatCount = ValueAnimator.INFINITE
+            start()
+        }
+    }
 
     fun render(
         activity: Activity,
@@ -101,7 +149,6 @@ object StudioTabController {
                 if (stroke != null) setStroke(dp(1), stroke)
             }
 
-        // Clean launcher card in Me -> Studio tab (plus auto-opens full-screen workspace)
         val card = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             background = box(cCard, 18, cBorder)
@@ -164,14 +211,15 @@ object StudioTabController {
                 typeface = Typeface.DEFAULT_BOLD
                 setPadding(dp(8), 0, 0, 0)
             })
+            attachSpringPress(this)
             setOnClickListener {
                 openFullScreen(activity, isDark, onPublished)
             }
         }
         card.addView(openBtn)
+        animateSlideFadeIn(card, 0L, 12f)
         container.addView(card)
 
-        // Automatically open the full-screen workspace the first time user enters Me -> Studio
         if (!autoOpenedOnce && fullScreenDialog?.isShowing != true) {
             autoOpenedOnce = true
             mainHandler.post {
@@ -213,11 +261,15 @@ object StudioTabController {
             fullScreenDialog = null
             dialogRoot = null
             dialogScroll = null
+            activeStreamTextView = null
         }
 
         dialog.setContentView(root)
         rebuildFullScreen(activity, isDark, onPublished)
         dialog.show()
+
+        // Smooth full-screen slide-up + fade entrance
+        animateSlideFadeIn(root, 0L, 36f)
     }
 
     private fun refreshFullScreen(activity: Activity, isDark: Boolean, onPublished: () -> Unit) {
@@ -229,6 +281,7 @@ object StudioTabController {
     private fun rebuildFullScreen(activity: Activity, isDark: Boolean, onPublished: () -> Unit) {
         val root = dialogRoot ?: return
         root.removeAllViews()
+        activeStreamTextView = null
 
         val d = activity.resources.displayMetrics.density
         fun dp(v: Int) = (v * d).toInt()
@@ -262,14 +315,12 @@ object StudioTabController {
         val pkg = StudioCloudBuilder.slugPackage(appName)
         val slug = pkg.substringAfterLast('.')
 
-        // ============================================================
-        // 1. PINNED TOP BAR (OpenCode / Claude Code mobile header)
-        // ============================================================
+        // 1. PINNED TOP BAR
         val topBar = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setBackgroundColor(cBg)
-            setPadding(dp(12), dp(12), dp(12), dp(10))
+            setPadding(dp(12), dp(10), dp(12), dp(10))
         }
 
         val backBtn = LinearLayout(activity).apply {
@@ -277,7 +328,11 @@ object StudioTabController {
             background = box(cSurface, 10, cBorder)
             layoutParams = LinearLayout.LayoutParams(dp(36), dp(36)).apply { marginEnd = dp(10) }
             addView(StudioIcons.view(activity, StudioIcons.Kind.BACK, 18, cText))
-            setOnClickListener { fullScreenDialog?.dismiss() }
+            attachSpringPress(this)
+            setOnClickListener {
+                root.animate().alpha(0f).translationY(28 * d).setDuration(150L)
+                    .withEndAction { fullScreenDialog?.dismiss() }.start()
+            }
         }
         topBar.addView(backBtn)
 
@@ -308,7 +363,6 @@ object StudioTabController {
         })
         topBar.addView(projectCol)
 
-        // Connection status pill (dot View + label, zero unicode)
         val connPill = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -318,16 +372,19 @@ object StudioTabController {
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply { marginEnd = dp(6) }
-            addView(View(activity).apply {
+            val dot = View(activity).apply {
                 background = circle(if (signedIn) cGreen else cCoral)
                 layoutParams = LinearLayout.LayoutParams(dp(7), dp(7)).apply { marginEnd = dp(6) }
-            })
+            }
+            if (!signedIn) startPulseAnim(dot)
+            addView(dot)
             addView(TextView(activity).apply {
                 text = if (signedIn) "Gemini" else "Connect"
                 setTextColor(if (signedIn) cText else cCoral)
                 textSize = 11.5f
                 typeface = Typeface.DEFAULT_BOLD
             })
+            attachSpringPress(this)
             setOnClickListener {
                 StudioGeminiClient.showGoogleSignInDialog(activity, isDark) {
                     Toast.makeText(activity, "Google Gemini connected", Toast.LENGTH_SHORT).show()
@@ -337,24 +394,24 @@ object StudioTabController {
         }
         topBar.addView(connPill)
 
-        // New Session (+) icon button
         val newBtn = LinearLayout(activity).apply {
             gravity = Gravity.CENTER
             background = box(cSurface, 10, cBorder)
             layoutParams = LinearLayout.LayoutParams(dp(34), dp(34)).apply { marginEnd = dp(6) }
             addView(StudioIcons.view(activity, StudioIcons.Kind.PLUS, 16, cMuted))
+            attachSpringPress(this)
             setOnClickListener {
                 clearSession(activity) { refreshFullScreen(activity, isDark, onPublished) }
             }
         }
         topBar.addView(newBtn)
 
-        // Settings (Sliders) icon button
         val settingsBtn = LinearLayout(activity).apply {
             gravity = Gravity.CENTER
             background = box(cSurface, 10, cBorder)
             layoutParams = LinearLayout.LayoutParams(dp(34), dp(34))
             addView(StudioIcons.view(activity, StudioIcons.Kind.SLIDERS, 16, cMuted))
+            attachSpringPress(this)
             setOnClickListener {
                 showSettingsDialog(activity, isDark) { refreshFullScreen(activity, isDark, onPublished) }
             }
@@ -362,15 +419,12 @@ object StudioTabController {
         topBar.addView(settingsBtn)
         root.addView(topBar)
 
-        // Subtle 1dp top divider
         root.addView(View(activity).apply {
             setBackgroundColor(cBorder)
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1))
         })
 
-        // ============================================================
-        // 2. FULL-HEIGHT SCROLLABLE AGENT WORKSPACE
-        // ============================================================
+        // 2. FULL-HEIGHT SCROLLABLE AGENT WORKSPACE WITH SMOOTH LAYOUT TRANSITIONS
         val scroll = ScrollView(activity).apply {
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
             isVerticalScrollBarEnabled = false
@@ -381,10 +435,13 @@ object StudioTabController {
         val feed = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(16), dp(16), dp(16), dp(20))
+            layoutTransition = LayoutTransition().apply {
+                enableTransitionType(LayoutTransition.CHANGING)
+                setDuration(200L)
+            }
         }
 
         if (messages.isEmpty()) {
-            // Centered OpenCode / Claude Mobile welcome canvas
             val welcomeWrap = LinearLayout(activity).apply {
                 orientation = LinearLayout.VERTICAL
                 gravity = Gravity.CENTER_HORIZONTAL
@@ -397,24 +454,30 @@ object StudioTabController {
                 layoutParams = LinearLayout.LayoutParams(dp(54), dp(54)).apply { bottomMargin = dp(16) }
                 addView(StudioIcons.view(activity, StudioIcons.Kind.SPARKLE, 26, cCoral))
             }
+            animateSlideFadeIn(logoCircle, 0L, 12f)
             welcomeWrap.addView(logoCircle)
 
-            welcomeWrap.addView(TextView(activity).apply {
+            val h1 = TextView(activity).apply {
                 text = "What are we building?"
                 setTextColor(cText)
                 textSize = 21f
                 typeface = Typeface.DEFAULT_BOLD
                 gravity = Gravity.CENTER
-            })
-            welcomeWrap.addView(TextView(activity).apply {
+            }
+            animateSlideFadeIn(h1, 40L, 12f)
+            welcomeWrap.addView(h1)
+
+            val sub = TextView(activity).apply {
                 text = "Native Kotlin codegen, cloud Gradle build, and 1-tap APK install."
                 setTextColor(cMuted)
                 textSize = 13f
                 gravity = Gravity.CENTER
                 setPadding(dp(12), dp(6), dp(12), dp(22))
-            })
+            }
+            animateSlideFadeIn(sub, 75L, 10f)
+            welcomeWrap.addView(sub)
 
-            starterPrompts.forEach { (iconKind, title, promptText) ->
+            starterPrompts.forEachIndexed { idx, (iconKind, title, promptText) ->
                 val row = LinearLayout(activity).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
@@ -451,6 +514,7 @@ object StudioTabController {
                     })
                     addView(textCol)
 
+                    attachSpringPress(this)
                     setOnClickListener {
                         if (!StudioGeminiClient.isSignedIn(activity)) {
                             StudioGeminiClient.showGoogleSignInDialog(activity, isDark) {
@@ -465,12 +529,13 @@ object StudioTabController {
                         }
                     }
                 }
+                animateSlideFadeIn(row, 100L + idx * 55L, 14f)
                 welcomeWrap.addView(row)
             }
             feed.addView(welcomeWrap)
         } else {
-            // Conversation & Agent Response Stream
             messages.forEachIndexed { idx, msg ->
+                val isNew = idx > lastAnimatedMsgIndex
                 if (msg.isUser) {
                     val userRow = LinearLayout(activity).apply {
                         orientation = LinearLayout.HORIZONTAL
@@ -488,8 +553,10 @@ object StudioTabController {
                         setPadding(dp(14), dp(10), dp(14), dp(10))
                         maxWidth = (activity.resources.displayMetrics.widthPixels * 0.82f).toInt()
                     })
+                    if (isNew) animateSlideFadeIn(userRow, 0L, 12f)
                     feed.addView(userRow)
                 } else {
+                    val isLiveThinking = isGenerating && idx == messages.lastIndex
                     val agentRow = LinearLayout(activity).apply {
                         orientation = LinearLayout.HORIZONTAL
                         layoutParams = LinearLayout.LayoutParams(
@@ -504,27 +571,60 @@ object StudioTabController {
                             marginEnd = dp(10)
                             topMargin = dp(2)
                         }
-                        addView(
-                            StudioIcons.view(
-                                activity,
-                                if (msg.isError) StudioIcons.Kind.ALERT else StudioIcons.Kind.SPARKLE,
-                                13,
-                                if (msg.isError) cRed else cCoral
-                            )
+                        val ico = StudioIcons.view(
+                            activity,
+                            if (msg.isError) StudioIcons.Kind.ALERT else StudioIcons.Kind.SPARKLE,
+                            13,
+                            if (msg.isError) cRed else cCoral
                         )
+                        if (isLiveThinking) {
+                            ObjectAnimator.ofFloat(ico, View.ROTATION, 0f, 360f).apply {
+                                duration = 1800L
+                                repeatCount = ValueAnimator.INFINITE
+                                start()
+                            }
+                        }
+                        addView(ico)
                     }
                     agentRow.addView(badge)
 
-                    agentRow.addView(TextView(activity).apply {
+                    val rightCol = LinearLayout(activity).apply {
+                        orientation = LinearLayout.VERTICAL
+                        layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                    }
+
+                    val tv = TextView(activity).apply {
                         text = msg.text
                         setTextColor(if (msg.isError) cRed else cText)
                         textSize = 14f
                         setLineSpacing(dp(3).toFloat(), 1f)
-                        layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-                    })
+                    }
+                    if (isLiveThinking) activeStreamTextView = tv
+                    rightCol.addView(tv)
+
+                    // Animated pulsing dots while waiting for Gemini
+                    if (isLiveThinking) {
+                        val dotsRow = LinearLayout(activity).apply {
+                            orientation = LinearLayout.HORIZONTAL
+                            setPadding(0, dp(8), 0, 0)
+                        }
+                        for (k in 0 until 3) {
+                            val dot = View(activity).apply {
+                                background = circle(cCoral)
+                                layoutParams = LinearLayout.LayoutParams(dp(6), dp(6)).apply { marginEnd = dp(5) }
+                            }
+                            startPulseAnim(dot, k * 160L)
+                            dotsRow.addView(dot)
+                        }
+                        rightCol.addView(dotsRow)
+                    }
+
+                    agentRow.addView(rightCol)
+                    if (isNew) animateSlideFadeIn(agentRow, 30L, 12f)
                     feed.addView(agentRow)
                 }
             }
+            lastAnimatedMsgIndex = messages.lastIndex
         }
 
         // Collapsible Agent Tool Card: File Write + Cloud Build
@@ -535,16 +635,17 @@ object StudioTabController {
                 orientation = LinearLayout.VERTICAL
                 background = box(cSurface, 14, cBorder)
                 setPadding(dp(12), dp(12), dp(12), dp(12))
+                layoutTransition = LayoutTransition().apply { setDuration(200L) }
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT
                 ).apply { bottomMargin = dp(12) }
             }
 
-            // Tool Header: [FileCode] MainActivity.kt · N lines [Chevron]
             val fileHeader = LinearLayout(activity).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
+                attachSpringPress(this)
                 setOnClickListener {
                     showCodePreview = !showCodePreview
                     refreshFullScreen(activity, isDark, onPublished)
@@ -588,6 +689,7 @@ object StudioTabController {
                 val copyRow = LinearLayout(activity).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.END or Gravity.CENTER_VERTICAL
+                    attachSpringPress(this)
                     setOnClickListener {
                         val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                         cm.setPrimaryClip(ClipData.newPlainText("MainActivity.kt", code))
@@ -610,10 +712,10 @@ object StudioTabController {
                     typeface = Typeface.MONOSPACE
                     setPadding(0, dp(6), 0, 0)
                 })
+                animateSlideFadeIn(codePanel, 0L, 8f)
                 toolCard.addView(codePanel)
             }
 
-            // Build Terminal Status Row
             if (buildStatusText.isNotBlank()) {
                 val fail = buildResult?.status == "failure" || buildStatusText.startsWith("Build failed")
                 val ok = buildResult?.status == "success"
@@ -637,7 +739,9 @@ object StudioTabController {
                     fail -> cRed
                     else -> cCoral
                 }
-                statusRow.addView(StudioIcons.view(activity, stIcon, 15, stColor))
+                val iconV = StudioIcons.view(activity, stIcon, 15, stColor)
+                if (isBuilding) startPulseAnim(iconV)
+                statusRow.addView(iconV)
                 statusRow.addView(TextView(activity).apply {
                     text = buildStatusText
                     setTextColor(if (fail) cRed else cText)
@@ -649,7 +753,6 @@ object StudioTabController {
                 toolCard.addView(statusRow)
             }
 
-            // Action Buttons (Vector Icons + Labels)
             val built = buildResult
             if (built?.status == "success" && !built.apkDownloadUrl.isNullOrBlank()) {
                 val actionRow = LinearLayout(activity).apply {
@@ -673,6 +776,7 @@ object StudioTabController {
                         typeface = Typeface.DEFAULT_BOLD
                         setPadding(dp(6), 0, 0, 0)
                     })
+                    attachSpringPress(this)
                     setOnClickListener {
                         isInstalling = true
                         refreshFullScreen(activity, isDark, onPublished)
@@ -710,6 +814,7 @@ object StudioTabController {
                         typeface = Typeface.DEFAULT_BOLD
                         setPadding(dp(6), 0, 0, 0)
                     })
+                    attachSpringPress(this)
                     setOnClickListener {
                         isPublishing = true
                         refreshFullScreen(activity, isDark, onPublished)
@@ -767,6 +872,7 @@ object StudioTabController {
                         typeface = Typeface.DEFAULT_BOLD
                         setPadding(dp(7), 0, 0, 0)
                     })
+                    attachSpringPress(this)
                     setOnClickListener {
                         triggerCloudBuild(activity, pkg, code) {
                             refreshFullScreen(activity, isDark, onPublished)
@@ -794,6 +900,7 @@ object StudioTabController {
                             typeface = Typeface.DEFAULT_BOLD
                             setPadding(dp(6), 0, 0, 0)
                         })
+                        attachSpringPress(this)
                         setOnClickListener {
                             sendPromptToGemini(
                                 activity,
@@ -811,14 +918,11 @@ object StudioTabController {
         scroll.addView(feed)
         root.addView(scroll)
 
-        // Auto-scroll to bottom when messages exist
         if (messages.isNotEmpty()) {
             scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
         }
 
-        // ============================================================
-        // 3. PINNED BOTTOM FLOATING COMPOSER (Claude / OpenCode style)
-        // ============================================================
+        // 3. PINNED BOTTOM FLOATING COMPOSER
         val composerWrap = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(cBg)
@@ -869,6 +973,7 @@ object StudioTabController {
                 typeface = Typeface.MONOSPACE
                 setPadding(dp(5), 0, 0, 0)
             })
+            attachSpringPress(this)
             setOnClickListener {
                 showSettingsDialog(activity, isDark) { refreshFullScreen(activity, isDark, onPublished) }
             }
@@ -892,6 +997,7 @@ object StudioTabController {
                     Color.WHITE
                 )
             )
+            attachSpringPress(this)
             setOnClickListener {
                 val txt = promptDraft.trim()
                 if (txt.isBlank()) {
@@ -919,6 +1025,7 @@ object StudioTabController {
 
     private fun clearSession(activity: Activity, onRefresh: () -> Unit) {
         messages.clear()
+        lastAnimatedMsgIndex = -1
         geminiMeta = StudioGeminiMeta()
         latestCode = null
         buildResult = null
@@ -973,6 +1080,7 @@ object StudioTabController {
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         })
         val closeIcon = StudioIcons.view(activity, StudioIcons.Kind.CLOSE, 18, cMuted).apply {
+            attachSpringPress(this)
             setOnClickListener { dialog.dismiss() }
         }
         headerRow.addView(closeIcon)
@@ -1028,6 +1136,7 @@ object StudioTabController {
                         setTextColor(Color.WHITE)
                         if (sel) setPadding(dp(4), 0, 0, 0)
                     })
+                    attachSpringPress(this)
                     setOnClickListener {
                         chosenAccent = hex
                         rebuildSwatches()
@@ -1071,6 +1180,7 @@ object StudioTabController {
             background = box(cCoral, 12)
             setPadding(dp(14), dp(11), dp(14), dp(11))
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            attachSpringPress(this)
             setOnClickListener {
                 appName = nameEt.text.toString().trim().ifBlank { "My Studio App" }
                 accentColor = chosenAccent
@@ -1086,6 +1196,13 @@ object StudioTabController {
         dialog.window?.setBackgroundDrawableResource(android.R.color.transparent)
         dialog.window?.setLayout((activity.resources.displayMetrics.widthPixels * 0.92f).toInt(), ViewGroup.LayoutParams.WRAP_CONTENT)
         dialog.show()
+
+        // Smooth scale + fade modal entrance
+        root.alpha = 0f
+        root.scaleX = 0.93f
+        root.scaleY = 0.93f
+        root.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(200L)
+            .setInterpolator(DecelerateInterpolator(2.0f)).start()
     }
 
     private fun sendPromptToGemini(activity: Activity, userText: String, onRefresh: () -> Unit) {
@@ -1106,17 +1223,18 @@ object StudioTabController {
             isFollowUp = isFollowUp
         )
 
-        var lastUiTick = 0L
         StudioGeminiClient.streamPrompt(
             activity = activity,
             prompt = fullPrompt,
             meta = geminiMeta,
             onStreamText = { partial ->
-                replyMsg.text = StudioCloudBuilder.stripCodeBlocksForChat(partial)
-                val now = System.currentTimeMillis()
-                if (now - lastUiTick > 450L) {
-                    lastUiTick = now
-                    onRefresh()
+                val display = StudioCloudBuilder.stripCodeBlocksForChat(partial)
+                replyMsg.text = display
+                // Zero-flicker in-place streaming text update!
+                val tv = activeStreamTextView
+                if (tv != null) {
+                    tv.text = display
+                    dialogScroll?.post { dialogScroll?.fullScroll(View.FOCUS_DOWN) }
                 }
             },
             onComplete = { fullText, newMeta ->

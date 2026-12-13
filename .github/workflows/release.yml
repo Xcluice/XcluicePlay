@@ -55,10 +55,10 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.5.2' }}
-          name: Xcluice Play ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.5.2' }}
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.5.3' }}
+          name: Xcluice Play ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.5.3' }}
           body: |
-            - True full-screen Studio agent workspace inspired by OpenCode Web & Claude Code UI (pinned header, full-height chat & collapsible tool-call stream, pinned floating bottom composer)
-            - Replaced all unicode symbols with crisp Lucide-style native vector icons (StudioIcons)
-            - Uses hidden Gemini WebView engine (zero HTTP 400s) + real device User-Agent
+            - Fixed Gemini hanging on "Thinking..." by running authenticated in-page fetch streaming directly inside the Gemini WebView with live WIZ_global_data tokens and minimal StreamGenerate payload
+            - Added smooth native animations across Studio (slide-up screen entrance, spring-press buttons/cards, staggered starter cards, pulsing thinking dots + rotating sparkle badge, animated Settings modal, LayoutTransition code expand/collapse, and zero-flicker live text streaming)
+            - Vector icons everywhere (including Connect Google Gemini sheet)
           files: XcluicePlay-release.apk
