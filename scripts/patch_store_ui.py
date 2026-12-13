@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Applies v1.4.1–v1.4.2 Play Store Material 3 nav icons, strict Apps/Games separation & Update Release flow."""
+"""Applies v1.4.1–v1.5.0 Play Store Material 3 nav icons, Apps/Games separation, Update flow, Branded Share Links & Me → Studio."""
 from pathlib import Path
 import sys
 
@@ -520,5 +520,86 @@ new_toast = 'Toast.makeText(this, if (uploadUpdateMode) "${uploadName.trim()} up
 if old_toast in src:
     src = src.replace(old_toast, new_toast, 1)
 
+# 5. Clean branded Share links (never expose raw Supabase storage URLs!)
+old_share = '''                activeDetailApp?.let { app ->
+                    val url = StoreCatalog.getCached(app.id)?.releasePageUrl
+                        ?: "https://github.com/${app.repoOwner}/${app.repoName}/releases/latest"
+                    val share = Intent(Intent.ACTION_SEND).apply {
+                        type = "text/plain"
+                        putExtra(Intent.EXTRA_TEXT, "${app.name} by ${app.developer} — $url")
+                    }
+                    startActivity(Intent.createChooser(share, "Share ${app.name}"))
+                }'''
+
+new_share = '''                activeDetailApp?.let { app ->
+                    val cachedUrl = StoreCatalog.getCached(app.id)?.releasePageUrl
+                    val url = when {
+                        app.isCommunityApp -> "https://xcluice.vercel.app/app/${app.id}"
+                        !cachedUrl.isNullOrBlank() && !cachedUrl.contains("supabase.co", ignoreCase = true) -> cachedUrl
+                        else -> "https://github.com/${app.repoOwner}/${app.repoName}/releases/latest"
+                    }
+                    val share = Intent(Intent.ACTION_SEND).apply {
+                        type = "text/plain"
+                        putExtra(Intent.EXTRA_TEXT, "${app.name} by ${app.developer} — $url")
+                    }
+                    startActivity(Intent.createChooser(share, "Share ${app.name}"))
+                }'''
+if old_share in src:
+    src = src.replace(old_share, new_share, 1)
+
+# 6. Me → Studio sub-tab (Native Google Gemini App Builder)
+old_me_tabs = '"me" -> if (dev != null) listOf("Console", "My Apps", "Edit Profile") else listOf("Developer Account")'
+new_me_tabs = '"me" -> if (dev != null) listOf("Console", "My Apps", "Studio", "Edit Profile") else listOf("Developer Account", "Studio")'
+if old_me_tabs in src:
+    src = src.replace(old_me_tabs, new_me_tabs, 1)
+
+old_render_me = '''    private fun renderMeView(animate: Boolean) {
+        val dev = DeveloperServerClient.getCurrentDeveloper(this)
+        if (dev == null) {
+            renderDeveloperAuthView(animate)
+            return
+        }
+
+        when (subTab) {
+            "Edit Profile" -> renderEditProfileView(dev, animate)
+            "My Apps" -> renderMyAppsList(dev, animate, standalone = true)
+            else -> renderDeveloperConsoleView(dev, animate)
+        }
+    }'''
+
+new_render_me = '''    private fun renderMeView(animate: Boolean) {
+        if (subTab == "Studio") {
+            StudioTabController.render(
+                activity = this,
+                container = contentContainer,
+                isDark = isDark,
+                onRefreshUi = { renderContent(animate = false) },
+                onPublished = {
+                    DeveloperServerClient.fetchCommunityCatalog {
+                        updateRealUpdateBadges()
+                        subTab = "My Apps"
+                        renderSubTabs()
+                        renderContent(animate = true)
+                    }
+                }
+            )
+            return
+        }
+
+        val dev = DeveloperServerClient.getCurrentDeveloper(this)
+        if (dev == null) {
+            renderDeveloperAuthView(animate)
+            return
+        }
+
+        when (subTab) {
+            "Edit Profile" -> renderEditProfileView(dev, animate)
+            "My Apps" -> renderMyAppsList(dev, animate, standalone = true)
+            else -> renderDeveloperConsoleView(dev, animate)
+        }
+    }'''
+if old_render_me in src:
+    src = src.replace(old_render_me, new_render_me, 1)
+
 target.write_text(src, encoding="utf-8")
-print("patch_store_ui.py (v1.4.2) applied cleanly to", target)
+print("patch_store_ui.py (v1.5.0) applied cleanly to", target)

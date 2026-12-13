@@ -55,9 +55,10 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.4.3' }}
-          name: Xcluice Play ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.4.3' }}
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.5.0' }}
+          name: Xcluice Play ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.5.0' }}
           body: |
-            - Persistent developer login: saves and auto-rotates refresh tokens silently so your session never expires
-            - Fixed mobile upload failures & fast timeouts: increased API/image/APK timeouts (up to 5 min for large APKs), cached upload target, 64 KB streaming buffer, clean socket closing, and automatic retry on transient drops
+            - New Me → Studio tab: sign in with Google Gemini once and build real Android APKs inside our native UI with streaming codegen, cloud Gradle compilation, in-app Install & Test, and 1-tap Publish to Xcluice Play
+            - Clean branded Share links (https://xcluice.vercel.app/app/<id>) with OpenGraph preview and direct download page instead of raw Supabase URLs
+            - Instant cached Me apps via direct Supabase Mumbai read + automatic GitHub release tracking for GitHub .apk links
           files: XcluicePlay-release.apk
