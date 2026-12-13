@@ -22,6 +22,7 @@ jobs:
         run: |
           python3 scripts/sync_real_icons.py
           python3 scripts/sync_real_catalog.py
+          python3 scripts/patch_store_ui.py
 
       - name: Setup JDK 17
         uses: actions/setup-java@v4
@@ -54,10 +55,9 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.4.0' }}
-          name: Xcluice Play ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.4.0' }}
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.4.1' }}
+          name: Xcluice Play ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.4.1' }}
           body: |
-            - Added Me tab between Apps and Manage with full Developer Console (create account, sign in, set Company Name & Company Logo)
-            - Publish Android apps live to Xcluice Play via direct APK upload from phone (auto-reads package, version & icon) or GitHub/direct URL
-            - Automatically deletes downloaded APK files right after installation succeeds to save device storage
+            - Updated bottom navigation bar with Play Store Material 3 rounded icons (outlined when unselected, filled inside the active pill when selected)
+            - Separated Apps and Games cleanly so games no longer appear on the Apps screen or Apps Top Charts
           files: XcluicePlay-release.apk
