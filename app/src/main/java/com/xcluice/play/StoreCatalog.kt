@@ -13,13 +13,17 @@ data class StoreApp(
     val repoOwner: String,
     val repoName: String,
     val candidatePackages: List<String>,
-    val tab: String,
+    val tab: String, // "games" | "apps"
     val category: String,
     val summary: String,
     val tags: List<String>,
     val iconRes: Int,
     val defaultScreenshots: List<String> = emptyList(),
-    val isPrivate: Boolean = false
+    val isPrivate: Boolean = false,
+    val featured: Boolean = false,
+    val featuredBadge: String = "",
+    val featuredHeadline: String = "",
+    val featuredColors: IntArray = intArrayOf(0xFF16222A.toInt(), 0xFF01875F.toInt())
 )
 
 data class LiveReleaseInfo(
@@ -48,11 +52,15 @@ object StoreCatalog {
             tab = "games",
             category = "Action",
             summary = "Native Android FPS with local Wi-Fi/Hotspot LAN multiplayer, CRASH & Outpost maps, 40 Hz combat sync, and AI bots.",
-            tags = listOf("FPS", "LAN Multiplayer", "Offline Bots"),
+            tags = listOf("FPS", "LAN Multiplayer", "Offline Bots", "Native"),
             iconRes = R.drawable.app_icon_dieforwin,
             defaultScreenshots = listOf(
                 "https://raw.githubusercontent.com/Xcluice/Dieforwin/main/app/src/main/res/drawable-nodpi/menu_bg_cod.webp"
-            )
+            ),
+            featured = true,
+            featuredBadge = "MAJOR UPDATE",
+            featuredHeadline = "40 Hz LAN Combat & CRASH Map",
+            featuredColors = intArrayOf(0xFF16222A.toInt(), 0xFF274046.toInt(), 0xFF01875F.toInt())
         ),
         StoreApp(
             id = "computewars",
@@ -66,7 +74,45 @@ object StoreCatalog {
             summary = "100% pure native Kotlin + OpenGL ES 2.0 3D low-poly AI-race strategy game with walkable golden campus and AGI Monolith.",
             tags = listOf("3D OpenGL ES", "Strategy", "Offline Audio"),
             iconRes = R.drawable.app_icon_computewars,
-            isPrivate = true
+            isPrivate = true,
+            featured = true,
+            featuredBadge = "PURE NATIVE 3D ENGINE",
+            featuredHeadline = "Build the AGI Monolith on Campus",
+            featuredColors = intArrayOf(0xFF1C1917.toInt(), 0xFF44403C.toInt(), 0xFFB45309.toInt())
+        ),
+        StoreApp(
+            id = "oreogem",
+            name = "OreoGem",
+            developer = "Xcluice",
+            repoOwner = "Xcluice",
+            repoName = "OreoGem",
+            candidatePackages = listOf("com.xcluice.oreogem"),
+            tab = "apps",
+            category = "Productivity",
+            summary = "Direct on-device Android 8.0+ Gemini client with Real Gemini full-screen mode and right-edge Native switcher.",
+            tags = listOf("AI", "Dual Mode", "Oreo 8.0+"),
+            iconRes = R.drawable.app_icon_oreogem,
+            featured = true,
+            featuredBadge = "EDITORS' CHOICE",
+            featuredHeadline = "Full Gemini + Native Mode on Oreo",
+            featuredColors = intArrayOf(0xFF0F172A.toInt(), 0xFF1E3A5F.toInt(), 0xFF0284C7.toInt())
+        ),
+        StoreApp(
+            id = "pexipdf",
+            name = "PexiPDF",
+            developer = "Xcluice",
+            repoOwner = "Xcluice",
+            repoName = "pexipdf",
+            candidatePackages = listOf("com.xcluice.pexipdf"),
+            tab = "apps",
+            category = "Productivity",
+            summary = "Native Jetpack Compose monochrome OLED PDF toolkit with camera scanner, reader, and Share Sheet.",
+            tags = listOf("PDF", "Scanner", "OLED"),
+            iconRes = R.drawable.app_icon_pexipdf,
+            featured = true,
+            featuredBadge = "ULTRA-LEAN NATIVE",
+            featuredHeadline = "Scan, Merge & Read PDFs Natively",
+            featuredColors = intArrayOf(0xFF111827.toInt(), 0xFF1E293B.toInt(), 0xFF2563EB.toInt())
         ),
         StoreApp(
             id = "minimilitia3d",
@@ -93,32 +139,6 @@ object StoreCatalog {
             summary = "Fast-paced aerial combat arcade game engineered for responsive mobile touch play.",
             tags = listOf("Arcade", "Aerial Combat"),
             iconRes = R.drawable.app_icon_jetstrike
-        ),
-        StoreApp(
-            id = "oreogem",
-            name = "OreoGem",
-            developer = "Xcluice",
-            repoOwner = "Xcluice",
-            repoName = "OreoGem",
-            candidatePackages = listOf("com.xcluice.oreogem"),
-            tab = "apps",
-            category = "Productivity",
-            summary = "Direct on-device Android 8.0+ Gemini client with Real Gemini full-screen mode and right-edge Native switcher.",
-            tags = listOf("AI", "Dual Mode", "Oreo 8.0+"),
-            iconRes = R.drawable.app_icon_oreogem
-        ),
-        StoreApp(
-            id = "pexipdf",
-            name = "PexiPDF",
-            developer = "Xcluice",
-            repoOwner = "Xcluice",
-            repoName = "pexipdf",
-            candidatePackages = listOf("com.xcluice.pexipdf"),
-            tab = "apps",
-            category = "Productivity",
-            summary = "Native Jetpack Compose monochrome OLED PDF toolkit with camera scanner, reader, and Share Sheet.",
-            tags = listOf("PDF", "Scanner", "OLED"),
-            iconRes = R.drawable.app_icon_pexipdf
         ),
         StoreApp(
             id = "xcluice_chat",
@@ -369,7 +389,7 @@ object StoreCatalog {
                 return LiveReleaseInfo(
                     versionTag = "Private",
                     releaseName = app.name,
-                    whatsNew = "Add a GitHub Token in Settings to fetch real releases, What's New notes, and APKs from private Xcluice repos.",
+                    whatsNew = "Add a GitHub Token in Settings (M avatar) to fetch real releases, What's New notes, and APKs from private Xcluice repos.",
                     apkDownloadUrl = null,
                     apkFileName = null,
                     apkSizeBytes = 0L,
@@ -496,7 +516,7 @@ object StoreCatalog {
             readTimeout = 15000
             instanceFollowRedirects = true
             setRequestProperty("Accept", "application/vnd.github+json")
-            setRequestProperty("User-Agent", "XcluicePlay-Android/1.0")
+            setRequestProperty("User-Agent", "XcluicePlay-Android/1.1")
             if (!githubToken.isNullOrBlank()) {
                 setRequestProperty("Authorization", "Bearer ${githubToken.trim()}")
             }

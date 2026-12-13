@@ -42,12 +42,11 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.0.0' }}
-          name: Xcluice Play ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.0.0' }}
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.1.0' }}
+          name: Xcluice Play ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.1.0' }}
           body: |
-            - Pure native Kotlin Android 8.0+ app store (zero WebView, zero fake installs or fake notifications)
-            - Real launcher icons bundled from all 22 Xcluice Android apps
-            - Monochrome Play adaptive icon
+            - Exact 1:1 native Play Store UI recreation (zero WebView): Spotlight Releases hero carousel, horizontal squircle icon shelf, Top Charts with category chips, Play Protect Manage dashboard, Wishlist, and full App Detail sheet
+            - Real bundled launcher icons for all 22 Xcluice Android apps + monochrome Play adaptive icon
             - Real HTTP Range pause, resume, and cancel APK downloads + Android PackageInstaller
-            - Live GitHub Releases integration for real What's New notes, exact sizes, and screenshots
+            - Real PackageManager installed/version detection and live GitHub Releases What's New notes & screenshots
           files: XcluicePlay-release.apk
