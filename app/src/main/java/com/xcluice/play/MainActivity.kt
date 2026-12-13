@@ -3,6 +3,7 @@ package com.xcluice.play
 import android.animation.Animator
 import android.animation.AnimatorListenerAdapter
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.Intent
 import android.content.res.ColorStateList
 import android.content.res.Configuration
@@ -10,6 +11,7 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Typeface
+import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
@@ -18,6 +20,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.text.Editable
+import android.text.InputType
 import android.text.TextUtils
 import android.text.TextWatcher
 import android.util.TypedValue
@@ -36,10 +39,18 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import java.io.File
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.hypot
 
 class MainActivity : Activity() {
+
+    companion object {
+        private const val REQ_PICK_DEV_LOGO = 4001
+        private const val REQ_PICK_APP_APK = 4002
+        private const val REQ_PICK_APP_ICON = 4003
+        private const val REQ_PICK_APP_SHOTS = 4004
+    }
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val prefs by lazy { getSharedPreferences("xcluice_play_prefs", MODE_PRIVATE) }
@@ -49,6 +60,38 @@ class MainActivity : Activity() {
     private var chartFilter = "All"
     private var searchQuery = ""
     private var isDark = false
+
+    // Developer Account & Upload Publisher state
+    private var devAuthMode = "register" // "register" | "login"
+    private var devAuthBusy = false
+    private var pendingDevLogoBitmap: Bitmap? = null
+    private var devAuthUsername = ""
+    private var devAuthPassword = ""
+    private var devAuthCompany = ""
+
+    private var editProfileCompany = ""
+    private var editProfileLogoBitmap: Bitmap? = null
+    private var editProfileBusy = false
+
+    private var uploadSheetOpen = false
+    private var uploadBusy = false
+    private var uploadStatusText = ""
+    private var uploadSourceMode = "apk" // "apk" | "link"
+    private var uploadEditAppId: String? = null
+    private var uploadName = ""
+    private var uploadPackage = ""
+    private var uploadVersion = "v1.0.0"
+    private var uploadTab = "apps"
+    private var uploadCategory = "Tools"
+    private var uploadSummary = ""
+    private var uploadWhatsNew = ""
+    private var uploadExternalLink = ""
+    private var uploadStagedApk: File? = null
+    private var uploadApkSizeBytes = 0L
+    private var uploadIconBitmap: Bitmap? = null
+    private var uploadExistingIconUrl = ""
+    private val uploadShotUris = ArrayList<Uri>()
+    private val uploadExistingShotUrls = ArrayList<String>()
 
     private val wishlist = HashSet<String>()
     private val lastPhaseByApp = HashMap<String, DownloadPhase>()
@@ -70,6 +113,8 @@ class MainActivity : Activity() {
     private lateinit var detailOverlay: FrameLayout
     private lateinit var detailBody: LinearLayout
     private lateinit var detailWishlistBtn: ImageView
+    private lateinit var uploadOverlay: FrameLayout
+    private lateinit var uploadBody: LinearLayout
     private var activeDetailApp: StoreApp? = null
 
     private val downloadListener: (DownloadProgressState) -> Unit = { state ->
@@ -104,6 +149,14 @@ class MainActivity : Activity() {
             }
         }
 
+        // Load live developer-published apps from our custom backend server
+        DeveloperServerClient.fetchCommunityCatalog { ok ->
+            if (ok) {
+                updateRealUpdateBadges()
+                renderContent(animate = false)
+            }
+        }
+
         SelfUpdater.checkForSelfUpdate(this)
     }
 
@@ -120,6 +173,10 @@ class MainActivity : Activity() {
     }
 
     override fun onBackPressed() {
+        if (uploadSheetOpen) {
+            if (!uploadBusy) closeUploadSheet()
+            return
+        }
         if (detailOverlay.visibility == View.VISIBLE) {
             closeDetail()
             return
@@ -128,11 +185,83 @@ class MainActivity : Activity() {
         super.onBackPressed()
     }
 
+    @Suppress("DEPRECATION")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (resultCode != RESULT_OK || data == null) return
+
+        when (requestCode) {
+            REQ_PICK_DEV_LOGO -> {
+                val uri = data.data ?: return
+                val bmp = DeveloperServerClient.decodeScaledBitmap(this, uri, 360)
+                if (bmp != null) {
+                    if (DeveloperServerClient.getCurrentDeveloper(this) != null && subTab == "Edit Profile") {
+                        editProfileLogoBitmap = bmp
+                    } else {
+                        pendingDevLogoBitmap = bmp
+                    }
+                    renderContent(animate = false)
+                }
+            }
+            REQ_PICK_APP_APK -> {
+                val uri = data.data ?: return
+                uploadStatusText = "Reading APK package info..."
+                renderUploadOverlay()
+                DeveloperServerClient.parsePickedApk(this, uri) { res ->
+                    res.onSuccess { meta ->
+                        uploadStagedApk = meta.stagedFile
+                        uploadApkSizeBytes = meta.fileSizeBytes
+                        if (uploadName.isBlank()) uploadName = meta.appName
+                        if (meta.packageName.isNotBlank()) uploadPackage = meta.packageName
+                        if (meta.versionName.isNotBlank()) uploadVersion = meta.versionName
+                        if (meta.iconBitmap != null && uploadIconBitmap == null) {
+                            uploadIconBitmap = meta.iconBitmap
+                        }
+                        uploadStatusText = ""
+                        Toast.makeText(this, "Loaded ${meta.appName} (${StoreCatalog.formatBytes(meta.fileSizeBytes)})", Toast.LENGTH_SHORT).show()
+                        renderUploadOverlay()
+                    }.onFailure { err ->
+                        uploadStatusText = ""
+                        Toast.makeText(this, err.message ?: "Could not read APK", Toast.LENGTH_LONG).show()
+                        renderUploadOverlay()
+                    }
+                }
+            }
+            REQ_PICK_APP_ICON -> {
+                val uri = data.data ?: return
+                val bmp = DeveloperServerClient.decodeScaledBitmap(this, uri, 256)
+                if (bmp != null) {
+                    uploadIconBitmap = bmp
+                    renderUploadOverlay()
+                }
+            }
+            REQ_PICK_APP_SHOTS -> {
+                val clip = data.clipData
+                if (clip != null) {
+                    for (i in 0 until clip.itemCount) {
+                        if (uploadShotUris.size >= 4) break
+                        clip.getItemAt(i).uri?.let { uploadShotUris.add(it) }
+                    }
+                } else {
+                    data.data?.let { if (uploadShotUris.size < 4) uploadShotUris.add(it) }
+                }
+                renderUploadOverlay()
+            }
+        }
+    }
+
     private fun saveWishlist() {
         prefs.edit().putStringSet("wishlist_ids", HashSet(wishlist)).apply()
     }
 
     private fun refreshAllReleases(force: Boolean, onAllFinished: (() -> Unit)? = null) {
+        DeveloperServerClient.fetchCommunityCatalog {
+            mainHandler.post {
+                updateRealUpdateBadges()
+                renderContent(animate = false)
+            }
+        }
+
         val publicApps = StoreCatalog.APPS.filter { it.isPublicRelease }
         if (publicApps.isEmpty()) {
             onAllFinished?.invoke()
@@ -153,7 +282,6 @@ class MainActivity : Activity() {
             }
         }
 
-        // Safety timeout so pull-to-refresh never hangs on slow networks
         mainHandler.postDelayed({ finishOnce() }, 5500L)
 
         publicApps.forEach { app ->
@@ -182,7 +310,6 @@ class MainActivity : Activity() {
             return
         }
 
-        // Compute exact center of the tapped theme toggle button relative to rootFrame
         val anchorLoc = IntArray(2)
         val rootLoc = IntArray(2)
         anchor.getLocationInWindow(anchorLoc)
@@ -200,7 +327,6 @@ class MainActivity : Activity() {
 
         buildShell(animateContent = false, restoreScrollY = savedScrollY)
 
-        // Place old theme snapshot behind the new rootContainer, then circular-reveal the new theme from the button!
         val snapshotView = ImageView(this).apply {
             setImageBitmap(oldBitmap)
             scaleType = ImageView.ScaleType.FIT_XY
@@ -211,7 +337,6 @@ class MainActivity : Activity() {
         }
         rootFrame.addView(snapshotView, 0)
 
-        // Spin-in animation on the new sun/moon icon
         themeToggleIcon.rotation = -140f
         themeToggleIcon.scaleX = 0.65f
         themeToggleIcon.scaleY = 0.65f
@@ -248,7 +373,7 @@ class MainActivity : Activity() {
     }
 
     private fun updateInPlaceDownloadProgress(state: DownloadProgressState) {
-        val app = StoreCatalog.APPS.firstOrNull { it.id == state.appId } ?: return
+        val app = StoreCatalog.allApps().firstOrNull { it.id == state.appId } ?: return
         val installedPkg = ApkInstaller.resolveInstalledPackage(this, app)
         val icon = resolveRealIcon(app, installedPkg)
         activeRingsByApp[state.appId]?.forEach { (ring, darkRing) ->
@@ -269,6 +394,17 @@ class MainActivity : Activity() {
                 return packageManager.getApplicationIcon(installedPkg)
             } catch (_: Exception) {}
         }
+        if (!app.remoteIconUrl.isNullOrBlank()) {
+            val cached = ScreenshotLoader.getCached(app.remoteIconUrl)
+            if (cached != null) return BitmapDrawable(resources, cached)
+            ScreenshotLoader.loadBitmap(app.remoteIconUrl) { bmp ->
+                val dr = BitmapDrawable(resources, bmp)
+                val st = DownloadManagerEngine.getState(app.id)
+                activeRingsByApp[app.id]?.forEach { (ring, darkRing) ->
+                    ring.bind(dr, st, darkRing)
+                }
+            }
+        }
         return try {
             resources.getDrawable(app.iconRes, theme)
         } catch (_: Exception) {
@@ -277,7 +413,7 @@ class MainActivity : Activity() {
     }
 
     private fun getRealUpdatesList(): List<StoreApp> {
-        return StoreCatalog.APPS.filter { app ->
+        return StoreCatalog.allApps().filter { app ->
             val pkg = ApkInstaller.resolveInstalledPackage(this, app)
             val ver = pkg?.let { ApkInstaller.getInstalledVersionName(this, it) }
             val live = StoreCatalog.getCached(app.id)
@@ -508,7 +644,6 @@ class MainActivity : Activity() {
         bellWrap.addView(bellBadgeView)
         topBar.addView(bellWrap)
 
-        // Direct Dark / Light Theme Toggle Button (replaces M avatar — circular reveal transition on tap!)
         val themeBtnWrap = FrameLayout(this).apply {
             background = rippleRounded(cElevated(), 18, cBorder())
             layoutParams = LinearLayout.LayoutParams(dp(36), dp(36)).apply {
@@ -543,7 +678,6 @@ class MainActivity : Activity() {
             setBackgroundColor(cBorder())
         })
 
-        // Main Scrollable Store Content wrapped in native Pull-Down-to-Refresh
         mainScroll = ScrollView(this).apply {
             isVerticalScrollBarEnabled = false
         }
@@ -564,7 +698,7 @@ class MainActivity : Activity() {
             onRefresh = {
                 refreshAllReleases(force = true) {
                     pullToRefresh.setRefreshing(false)
-                    Toast.makeText(this@MainActivity, "Releases refreshed", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this@MainActivity, "Store & releases refreshed", Toast.LENGTH_SHORT).show()
                 }
             }
         }
@@ -578,11 +712,12 @@ class MainActivity : Activity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
             setBackgroundColor(cBg())
-            setPadding(dp(8), dp(6), dp(8), dp(8))
+            setPadding(dp(6), dp(6), dp(6), dp(8))
         }
         rootContainer.addView(bottomNavContainer)
         rootFrame.addView(rootContainer)
 
+        // Detail Overlay
         detailOverlay = FrameLayout(this).apply {
             visibility = View.GONE
             setBackgroundColor(cBg())
@@ -595,7 +730,6 @@ class MainActivity : Activity() {
             orientation = LinearLayout.VERTICAL
             layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
         }
-
         val detailTopBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -614,10 +748,7 @@ class MainActivity : Activity() {
         }
         attachPressSpring(backBtn, 0.90f)
         detailTopBar.addView(backBtn)
-
-        detailTopBar.addView(View(this).apply {
-            layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
-        })
+        detailTopBar.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(0, 1, 1f) })
 
         detailWishlistBtn = ImageView(this).apply {
             setImageResource(R.drawable.ic_bookmark_outline)
@@ -626,9 +757,7 @@ class MainActivity : Activity() {
             background = rippleRounded(Color.TRANSPARENT, 20)
             setPadding(dp(9), dp(9), dp(9), dp(9))
             layoutParams = LinearLayout.LayoutParams(dp(40), dp(40))
-            setOnClickListener {
-                activeDetailApp?.let { toggleWishlist(it) }
-            }
+            setOnClickListener { activeDetailApp?.let { toggleWishlist(it) } }
         }
         detailTopBar.addView(detailWishlistBtn)
 
@@ -661,7 +790,6 @@ class MainActivity : Activity() {
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1))
             setBackgroundColor(cBorder())
         })
-
         val detailScroll = ScrollView(this).apply {
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
             isVerticalScrollBarEnabled = false
@@ -675,6 +803,62 @@ class MainActivity : Activity() {
         detailOverlay.addView(detailCol)
         rootFrame.addView(detailOverlay)
 
+        // Upload App Publisher Overlay
+        uploadOverlay = FrameLayout(this).apply {
+            visibility = View.GONE
+            setBackgroundColor(cBg())
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        }
+        val uploadCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        }
+        val uploadTopBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(8), dp(6), dp(14), dp(6))
+            setBackgroundColor(cBg())
+        }
+        val uploadBackBtn = FrameLayout(this).apply {
+            background = rippleRounded(Color.TRANSPARENT, 20)
+            layoutParams = LinearLayout.LayoutParams(dp(40), dp(40))
+            setOnClickListener { if (!uploadBusy) closeUploadSheet() }
+            addView(ImageView(this@MainActivity).apply {
+                setImageResource(R.drawable.ic_back)
+                setColorFilter(cText())
+                layoutParams = FrameLayout.LayoutParams(dp(22), dp(22), Gravity.CENTER)
+            })
+        }
+        attachPressSpring(uploadBackBtn, 0.90f)
+        uploadTopBar.addView(uploadBackBtn)
+        uploadTopBar.addView(TextView(this).apply {
+            text = "Publish App"
+            setTextColor(cText())
+            textSize = 17f
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(8), 0, 0, 0)
+        })
+        uploadCol.addView(uploadTopBar)
+        uploadCol.addView(View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1))
+            setBackgroundColor(cBorder())
+        })
+        val uploadScroll = ScrollView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+            isVerticalScrollBarEnabled = false
+        }
+        uploadBody = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(16), dp(18), dp(32))
+        }
+        uploadScroll.addView(uploadBody)
+        uploadCol.addView(uploadScroll)
+        uploadOverlay.addView(uploadCol)
+        rootFrame.addView(uploadOverlay)
+
         setContentView(rootFrame)
         updateRealUpdateBadges()
         renderSubTabs()
@@ -687,6 +871,10 @@ class MainActivity : Activity() {
             detailOverlay.visibility = View.VISIBLE
             updateDetailWishlistIcon(it, animate = false)
             renderDetailOverlay(it)
+        }
+        if (uploadSheetOpen) {
+            uploadOverlay.visibility = View.VISIBLE
+            renderUploadOverlay()
         }
     }
 
@@ -719,8 +907,10 @@ class MainActivity : Activity() {
             return
         }
 
+        val dev = DeveloperServerClient.getCurrentDeveloper(this)
         val tabs = when (primaryTab) {
             "games" -> listOf("For you", "Top charts", "Action", "Strategy")
+            "me" -> if (dev != null) listOf("Console", "My Apps", "Edit Profile") else listOf("Developer Account")
             "manage" -> listOf("Updates", "Installed", "Wishlist")
             else -> listOf("For you", "Top charts", "Productivity", "Tools", "Communication", "Personalization")
         }
@@ -736,6 +926,10 @@ class MainActivity : Activity() {
                 setOnClickListener {
                     if (subTab != label) {
                         subTab = label
+                        if (label == "Edit Profile") {
+                            editProfileCompany = DeveloperServerClient.getCurrentDeveloper(this@MainActivity)?.companyName ?: ""
+                            editProfileLogoBitmap = null
+                        }
                         renderSubTabs()
                         mainScroll.scrollTo(0, 0)
                         renderContent(animate = true)
@@ -769,6 +963,7 @@ class MainActivity : Activity() {
         val items = listOf(
             Triple("games", "Games", R.drawable.ic_nav_games),
             Triple("apps", "Apps", R.drawable.ic_nav_apps),
+            Triple("me", "Me", R.drawable.ic_nav_me),
             Triple("manage", "Manage", R.drawable.ic_nav_manage)
         )
 
@@ -791,7 +986,7 @@ class MainActivity : Activity() {
             }
 
             val pillFrame = FrameLayout(this).apply {
-                layoutParams = LinearLayout.LayoutParams(dp(64), dp(32)).apply {
+                layoutParams = LinearLayout.LayoutParams(dp(58), dp(32)).apply {
                     gravity = Gravity.CENTER_HORIZONTAL
                 }
             }
@@ -827,13 +1022,12 @@ class MainActivity : Activity() {
                     background = roundedBg(cPlayGreen(), 8)
                     setPadding(dp(4), 0, dp(4), 0)
                     layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(15), Gravity.TOP or Gravity.END).apply {
-                        marginEnd = dp(6)
+                        marginEnd = dp(4)
                     }
                 })
             }
             col.addView(pillFrame)
 
-            // Fixed: explicit WRAP_CONTENT + CENTER gravity so labels sit dead-center beneath each icon
             col.addView(TextView(this).apply {
                 text = label
                 textSize = 11.5f
@@ -860,8 +1054,9 @@ class MainActivity : Activity() {
         val q = searchQuery.trim().lowercase()
 
         if (q.isNotEmpty()) {
-            val matches = StoreCatalog.APPS.filter {
+            val matches = StoreCatalog.allApps().filter {
                 it.name.lowercase().contains(q) ||
+                    it.developer.lowercase().contains(q) ||
                     it.category.lowercase().contains(q) ||
                     it.summary.lowercase().contains(q) ||
                     it.tags.any { t -> t.lowercase().contains(q) }
@@ -878,6 +1073,11 @@ class MainActivity : Activity() {
             return
         }
 
+        if (primaryTab == "me") {
+            renderMeView(animate)
+            return
+        }
+
         if (primaryTab == "manage") {
             renderManageView(animate)
             return
@@ -889,8 +1089,8 @@ class MainActivity : Activity() {
         }
 
         if (subTab != "For you") {
-            val list = StoreCatalog.APPS.filter { it.tab == primaryTab && it.category == subTab }
-            contentContainer.addView(sectionHeader(subTab, "Native Xcluice builds for Android 8.0+"))
+            val list = StoreCatalog.allApps().filter { it.tab == primaryTab && it.category == subTab }
+            contentContainer.addView(sectionHeader(subTab, "Native builds for Android 8.0+"))
             if (list.isEmpty()) {
                 contentContainer.addView(emptyStateCard("No apps in $subTab", "Check another category tab above."))
             } else {
@@ -906,8 +1106,1080 @@ class MainActivity : Activity() {
         renderForYouView(animate)
     }
 
+    // ==================== ME TAB (DEVELOPER ACCOUNT & APP PUBLISHER) ====================
+
+    private fun renderMeView(animate: Boolean) {
+        val dev = DeveloperServerClient.getCurrentDeveloper(this)
+        if (dev == null) {
+            renderDeveloperAuthView(animate)
+            return
+        }
+
+        when (subTab) {
+            "Edit Profile" -> renderEditProfileView(dev, animate)
+            "My Apps" -> renderMyAppsList(dev, animate, standalone = true)
+            else -> renderDeveloperConsoleView(dev, animate)
+        }
+    }
+
+    private fun renderDeveloperAuthView(animate: Boolean) {
+        val hero = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = gradientBg(intArrayOf(0xFF16222A.toInt(), 0xFF274046.toInt(), 0xFF01875F.toInt()), 18)
+            setPadding(dp(18), dp(18), dp(18), dp(18))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(16)
+            }
+        }
+        hero.addView(TextView(this).apply {
+            text = "DEVELOPER CONSOLE"
+            setTextColor(Color.WHITE)
+            textSize = 10f
+            typeface = Typeface.DEFAULT_BOLD
+            background = roundedBg(0x28FFFFFF, 12)
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(8)
+            }
+        })
+        hero.addView(TextView(this).apply {
+            text = "Publish Your Apps on Xcluice Play"
+            setTextColor(Color.WHITE)
+            textSize = 19f
+            typeface = Typeface.DEFAULT_BOLD
+        })
+        hero.addView(TextView(this).apply {
+            text = "Create your developer account, set your company name & logo, and upload signed APKs or GitHub releases live to every user."
+            setTextColor(0xD8FFFFFF.toInt())
+            textSize = 12.5f
+            setPadding(0, dp(5), 0, 0)
+        })
+        if (animate) animateCardEnter(hero, 0)
+        contentContainer.addView(hero)
+
+        // Mode toggle: Create Account | Sign In
+        val toggleRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            background = roundedBg(cElevated(), 14)
+            setPadding(dp(4), dp(4), dp(4), dp(4))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(14)
+            }
+        }
+        listOf("register" to "Create Account", "login" to "Sign In").forEach { (mode, label) ->
+            val active = devAuthMode == mode
+            val tabBtn = TextView(this).apply {
+                text = label
+                textSize = 13f
+                typeface = Typeface.DEFAULT_BOLD
+                gravity = Gravity.CENTER
+                setTextColor(if (active) cText() else cSubText())
+                background = if (active) roundedBg(cCard(), 11, cBorder()) else null
+                setPadding(dp(10), dp(10), dp(10), dp(10))
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                setOnClickListener {
+                    if (devAuthMode != mode && !devAuthBusy) {
+                        devAuthMode = mode
+                        renderContent(animate = false)
+                    }
+                }
+            }
+            toggleRow.addView(tabBtn)
+        }
+        contentContainer.addView(toggleRow)
+
+        val formCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = roundedBg(cCard(), 16, cBorder())
+            setPadding(dp(16), dp(16), dp(16), dp(16))
+        }
+
+        if (devAuthMode == "register") {
+            // Company Logo Picker
+            val logoRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, 0, 0, dp(14))
+            }
+            val logoPreview = ImageView(this).apply {
+                scaleType = ImageView.ScaleType.CENTER_CROP
+                background = roundedBg(cElevated(), 30, cBorder())
+                clipToOutline = true
+                layoutParams = LinearLayout.LayoutParams(dp(60), dp(60)).apply { marginEnd = dp(14) }
+                if (pendingDevLogoBitmap != null) {
+                    setImageBitmap(pendingDevLogoBitmap)
+                } else {
+                    setImageResource(R.drawable.ic_nav_me)
+                    setColorFilter(cSubText())
+                    setPadding(dp(16), dp(16), dp(16), dp(16))
+                }
+                setOnClickListener { pickImage(REQ_PICK_DEV_LOGO) }
+            }
+            logoRow.addView(logoPreview)
+
+            val logoTextCol = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            logoTextCol.addView(TextView(this).apply {
+                text = "Company / Studio Logo"
+                setTextColor(cText())
+                textSize = 14f
+                typeface = Typeface.DEFAULT_BOLD
+            })
+            logoTextCol.addView(TextView(this).apply {
+                text = if (pendingDevLogoBitmap != null) "Logo selected — tap to change" else "Tap to choose logo from gallery"
+                setTextColor(cSubText())
+                textSize = 12f
+            })
+            logoRow.addView(logoTextCol)
+
+            val pickLogoBtn = TextView(this).apply {
+                text = "Pick Logo"
+                setTextColor(cPlayGreen())
+                textSize = 12f
+                typeface = Typeface.DEFAULT_BOLD
+                background = rippleRounded(cPlayTonal(), 14)
+                setPadding(dp(12), dp(7), dp(12), dp(7))
+                setOnClickListener { pickImage(REQ_PICK_DEV_LOGO) }
+            }
+            logoRow.addView(pickLogoBtn)
+            formCard.addView(logoRow)
+
+            formCard.addView(fieldLabel("Company / Studio Name"))
+            formCard.addView(styledInput("e.g. Xcluice Labs", devAuthCompany) { devAuthCompany = it })
+        }
+
+        formCard.addView(fieldLabel("Developer Username or Email"))
+        formCard.addView(styledInput("e.g. momin or dev@studio.com", devAuthUsername) { devAuthUsername = it })
+
+        formCard.addView(fieldLabel("Password"))
+        formCard.addView(styledInput("At least 6 characters", devAuthPassword, isPassword = true) { devAuthPassword = it })
+
+        val submitBtn = TextView(this).apply {
+            text = when {
+                devAuthBusy -> "Please wait..."
+                devAuthMode == "register" -> "Create Developer Account"
+                else -> "Sign In to Console"
+            }
+            setTextColor(Color.WHITE)
+            textSize = 14.5f
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            background = rippleRounded(if (devAuthBusy) cMuted() else cPlayGreen(), 22)
+            setPadding(dp(18), dp(13), dp(18), dp(13))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = dp(8)
+            }
+            setOnClickListener {
+                if (devAuthBusy) return@setOnClickListener
+                if (devAuthMode == "register") {
+                    if (devAuthCompany.trim().isBlank() || devAuthUsername.trim().isBlank() || devAuthPassword.length < 6) {
+                        Toast.makeText(this@MainActivity, "Enter company name, username, and 6+ char password", Toast.LENGTH_SHORT).show()
+                        return@setOnClickListener
+                    }
+                    devAuthBusy = true
+                    renderContent(animate = false)
+                    DeveloperServerClient.register(
+                        context = this@MainActivity,
+                        username = devAuthUsername,
+                        password = devAuthPassword,
+                        companyName = devAuthCompany,
+                        logoBitmap = pendingDevLogoBitmap
+                    ) { res ->
+                        devAuthBusy = false
+                        res.onSuccess {
+                            pendingDevLogoBitmap = null
+                            devAuthPassword = ""
+                            subTab = "Console"
+                            Toast.makeText(this@MainActivity, "Developer account ready!", Toast.LENGTH_SHORT).show()
+                            renderSubTabs()
+                            renderContent(animate = true)
+                        }.onFailure { err ->
+                            Toast.makeText(this@MainActivity, err.message ?: "Could not register", Toast.LENGTH_LONG).show()
+                            renderContent(animate = false)
+                        }
+                    }
+                } else {
+                    if (devAuthUsername.trim().isBlank() || devAuthPassword.isBlank()) {
+                        Toast.makeText(this@MainActivity, "Enter your username/email and password", Toast.LENGTH_SHORT).show()
+                        return@setOnClickListener
+                    }
+                    devAuthBusy = true
+                    renderContent(animate = false)
+                    DeveloperServerClient.login(this@MainActivity, devAuthUsername, devAuthPassword) { res ->
+                        devAuthBusy = false
+                        res.onSuccess {
+                            devAuthPassword = ""
+                            subTab = "Console"
+                            Toast.makeText(this@MainActivity, "Welcome back, ${it.companyName}!", Toast.LENGTH_SHORT).show()
+                            renderSubTabs()
+                            renderContent(animate = true)
+                        }.onFailure { err ->
+                            Toast.makeText(this@MainActivity, err.message ?: "Sign in failed", Toast.LENGTH_LONG).show()
+                            renderContent(animate = false)
+                        }
+                    }
+                }
+            }
+        }
+        attachPressSpring(submitBtn, 0.96f)
+        formCard.addView(submitBtn)
+        if (animate) animateCardEnter(formCard, 1)
+        contentContainer.addView(formCard)
+    }
+
+    private fun renderDeveloperConsoleView(dev: DeveloperAccount, animate: Boolean) {
+        val myApps = StoreCatalog.communityApps.filter { it.ownerId == dev.userId }
+
+        // Developer Profile Hero Card (saved Spotlight gradient: Midnight Navy -> Sky Steel)
+        val hero = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = gradientBg(intArrayOf(0xFF0F172A.toInt(), 0xFF1E3A5F.toInt(), 0xFF0284C7.toInt()), 18)
+            setPadding(dp(16), dp(16), dp(16), dp(16))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(14)
+            }
+        }
+
+        val topRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+
+        val logoView = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            background = roundedBg(0x28FFFFFF, 28)
+            clipToOutline = true
+            layoutParams = LinearLayout.LayoutParams(dp(56), dp(56)).apply { marginEnd = dp(14) }
+            if (dev.logoUrl.isNotBlank()) {
+                ScreenshotLoader.load(dev.logoUrl, this)
+            } else {
+                setImageResource(R.drawable.ic_nav_me)
+                setColorFilter(Color.WHITE)
+                setPadding(dp(14), dp(14), dp(14), dp(14))
+            }
+        }
+        topRow.addView(logoView)
+
+        val devInfo = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        devInfo.addView(TextView(this).apply {
+            text = dev.companyName.ifBlank { dev.username }
+            setTextColor(Color.WHITE)
+            textSize = 18.5f
+            typeface = Typeface.DEFAULT_BOLD
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        })
+        devInfo.addView(TextView(this).apply {
+            text = "@${dev.username} · ${myApps.size} published"
+            setTextColor(0xD0FFFFFF.toInt())
+            textSize = 12f
+        })
+        topRow.addView(devInfo)
+
+        val logoutBtn = FrameLayout(this).apply {
+            background = rippleRounded(0x28FFFFFF, 18)
+            layoutParams = LinearLayout.LayoutParams(dp(36), dp(36))
+            setOnClickListener {
+                DeveloperServerClient.signOut(this@MainActivity)
+                Toast.makeText(this@MainActivity, "Signed out", Toast.LENGTH_SHORT).show()
+                renderSubTabs()
+                renderContent(animate = true)
+            }
+            addView(ImageView(this@MainActivity).apply {
+                setImageResource(R.drawable.ic_logout)
+                setColorFilter(Color.WHITE)
+                layoutParams = FrameLayout.LayoutParams(dp(18), dp(18), Gravity.CENTER)
+            })
+        }
+        attachPressSpring(logoutBtn, 0.90f)
+        topRow.addView(logoutBtn)
+        hero.addView(topRow)
+
+        hero.addView(View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1)).apply {
+                topMargin = dp(14)
+                bottomMargin = dp(12)
+            }
+            setBackgroundColor(0x28FFFFFF)
+        })
+
+        val heroActions = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val uploadPrimaryBtn = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            background = rippleRounded(Color.WHITE, 20)
+            setPadding(dp(16), dp(10), dp(16), dp(10))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(8) }
+            setOnClickListener { openUploadSheet(null) }
+            addView(vectorIcon(R.drawable.ic_upload, 17, 0xFF0F172A.toInt()).apply {
+                layoutParams = LinearLayout.LayoutParams(dp(17), dp(17)).apply { marginEnd = dp(6) }
+            })
+            addView(TextView(this@MainActivity).apply {
+                text = "Upload App"
+                setTextColor(0xFF0F172A.toInt())
+                textSize = 13f
+                typeface = Typeface.DEFAULT_BOLD
+            })
+        }
+        attachPressSpring(uploadPrimaryBtn, 0.94f)
+        heroActions.addView(uploadPrimaryBtn)
+
+        val editProfBtn = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            background = rippleRounded(0x28FFFFFF, 20, 0x44FFFFFF)
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+            setOnClickListener {
+                editProfileCompany = dev.companyName
+                editProfileLogoBitmap = null
+                subTab = "Edit Profile"
+                renderSubTabs()
+                renderContent(animate = true)
+            }
+            addView(vectorIcon(R.drawable.ic_edit, 16, Color.WHITE).apply {
+                layoutParams = LinearLayout.LayoutParams(dp(16), dp(16)).apply { marginEnd = dp(6) }
+            })
+            addView(TextView(this@MainActivity).apply {
+                text = "Profile"
+                setTextColor(Color.WHITE)
+                textSize = 13f
+                typeface = Typeface.DEFAULT_BOLD
+            })
+        }
+        attachPressSpring(editProfBtn, 0.94f)
+        heroActions.addView(editProfBtn)
+        hero.addView(heroActions)
+
+        if (animate) animateCardEnter(hero, 0)
+        contentContainer.addView(hero)
+
+        renderMyAppsList(dev, animate, standalone = false)
+    }
+
+    private fun renderMyAppsList(dev: DeveloperAccount, animate: Boolean, standalone: Boolean) {
+        val myApps = StoreCatalog.communityApps.filter { it.ownerId == dev.userId }
+        contentContainer.addView(sectionHeader(
+            "My Published Apps (${myApps.size})",
+            "Live on Xcluice Play for all users"
+        ))
+
+        if (standalone) {
+            val addBtn = TextView(this).apply {
+                text = "+ Upload New App"
+                setTextColor(Color.WHITE)
+                textSize = 13.5f
+                typeface = Typeface.DEFAULT_BOLD
+                gravity = Gravity.CENTER
+                background = rippleRounded(cPlayGreen(), 20)
+                setPadding(dp(16), dp(11), dp(16), dp(11))
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = dp(12)
+                }
+                setOnClickListener { openUploadSheet(null) }
+            }
+            attachPressSpring(addBtn, 0.96f)
+            contentContainer.addView(addBtn)
+        }
+
+        if (myApps.isEmpty()) {
+            val empty = emptyStateCard(
+                "No apps published yet",
+                "Tap Upload App above to publish an APK from your phone or link a GitHub repository."
+            )
+            if (animate) animateCardEnter(empty, 1)
+            contentContainer.addView(empty)
+            return
+        }
+
+        myApps.forEachIndexed { idx, app ->
+            val live = StoreCatalog.getCached(app.id)
+            val card = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                background = roundedBg(cCard(), 16, cBorder())
+                setPadding(dp(12), dp(12), dp(12), dp(12))
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = dp(10)
+                }
+                setOnClickListener { openDetail(app) }
+            }
+            attachPressSpring(card, 0.98f)
+            card.addView(buildAppRowCard(app, embedded = true))
+
+            card.addView(View(this).apply {
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1)).apply {
+                    topMargin = dp(8)
+                    bottomMargin = dp(8)
+                }
+                setBackgroundColor(cBorder())
+            })
+
+            val bar = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            bar.addView(TextView(this).apply {
+                text = "${live?.versionTag ?: "v1.0.0"} · ${app.category}"
+                setTextColor(cSubText())
+                textSize = 12f
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            })
+
+            val editBtn = TextView(this).apply {
+                text = "Edit"
+                setTextColor(cPlayGreen())
+                textSize = 12f
+                typeface = Typeface.DEFAULT_BOLD
+                background = rippleRounded(cPlayTonal(), 14)
+                setPadding(dp(12), dp(6), dp(12), dp(6))
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    marginEnd = dp(8)
+                }
+                setOnClickListener { openUploadSheet(app) }
+            }
+            bar.addView(editBtn)
+
+            val delBtn = FrameLayout(this).apply {
+                background = rippleRounded(cSurface(), 14, cBorder())
+                layoutParams = LinearLayout.LayoutParams(dp(32), dp(30))
+                setOnClickListener { confirmDeleteApp(app) }
+                addView(ImageView(this@MainActivity).apply {
+                    setImageResource(R.drawable.ic_delete)
+                    setColorFilter(0xFFDC2626.toInt())
+                    layoutParams = FrameLayout.LayoutParams(dp(16), dp(16), Gravity.CENTER)
+                })
+            }
+            bar.addView(delBtn)
+            card.addView(bar)
+
+            if (animate) animateCardEnter(card, idx + 1)
+            contentContainer.addView(card)
+        }
+    }
+
+    private fun renderEditProfileView(dev: DeveloperAccount, animate: Boolean) {
+        if (editProfileCompany.isBlank()) editProfileCompany = dev.companyName
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = roundedBg(cCard(), 16, cBorder())
+            setPadding(dp(16), dp(16), dp(16), dp(16))
+        }
+        card.addView(TextView(this).apply {
+            text = "Developer Identity"
+            setTextColor(cText())
+            textSize = 16.5f
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(0, 0, 0, dp(14))
+        })
+
+        val logoRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 0, 0, dp(16))
+        }
+        val logoPreview = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            background = roundedBg(cElevated(), 32, cBorder())
+            clipToOutline = true
+            layoutParams = LinearLayout.LayoutParams(dp(64), dp(64)).apply { marginEnd = dp(14) }
+            when {
+                editProfileLogoBitmap != null -> setImageBitmap(editProfileLogoBitmap)
+                dev.logoUrl.isNotBlank() -> ScreenshotLoader.load(dev.logoUrl, this)
+                else -> {
+                    setImageResource(R.drawable.ic_nav_me)
+                    setColorFilter(cSubText())
+                    setPadding(dp(16), dp(16), dp(16), dp(16))
+                }
+            }
+            setOnClickListener { pickImage(REQ_PICK_DEV_LOGO) }
+        }
+        logoRow.addView(logoPreview)
+
+        val changeLogoBtn = TextView(this).apply {
+            text = "Change Company Logo"
+            setTextColor(cPlayGreen())
+            textSize = 13f
+            typeface = Typeface.DEFAULT_BOLD
+            background = rippleRounded(cPlayTonal(), 16)
+            setPadding(dp(14), dp(9), dp(14), dp(9))
+            setOnClickListener { pickImage(REQ_PICK_DEV_LOGO) }
+        }
+        logoRow.addView(changeLogoBtn)
+        card.addView(logoRow)
+
+        card.addView(fieldLabel("Company / Studio Name"))
+        card.addView(styledInput("Company name", editProfileCompany) { editProfileCompany = it })
+
+        val saveBtn = TextView(this).apply {
+            text = if (editProfileBusy) "Saving..." else "Save Developer Profile"
+            setTextColor(Color.WHITE)
+            textSize = 14f
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            background = rippleRounded(if (editProfileBusy) cMuted() else cPlayGreen(), 22)
+            setPadding(dp(16), dp(12), dp(16), dp(12))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = dp(8)
+            }
+            setOnClickListener {
+                if (editProfileBusy) return@setOnClickListener
+                if (editProfileCompany.trim().isBlank()) {
+                    Toast.makeText(this@MainActivity, "Company name cannot be empty", Toast.LENGTH_SHORT).show()
+                    return@setOnClickListener
+                }
+                editProfileBusy = true
+                renderContent(animate = false)
+                DeveloperServerClient.updateProfile(this@MainActivity, editProfileCompany, editProfileLogoBitmap) { res ->
+                    editProfileBusy = false
+                    res.onSuccess {
+                        editProfileLogoBitmap = null
+                        Toast.makeText(this@MainActivity, "Developer profile updated!", Toast.LENGTH_SHORT).show()
+                        DeveloperServerClient.fetchCommunityCatalog {
+                            subTab = "Console"
+                            renderSubTabs()
+                            renderContent(animate = true)
+                        }
+                    }.onFailure { err ->
+                        Toast.makeText(this@MainActivity, err.message ?: "Update failed", Toast.LENGTH_LONG).show()
+                        renderContent(animate = false)
+                    }
+                }
+            }
+        }
+        attachPressSpring(saveBtn, 0.96f)
+        card.addView(saveBtn)
+        if (animate) animateCardEnter(card, 0)
+        contentContainer.addView(card)
+    }
+
+    private fun confirmDeleteApp(app: StoreApp) {
+        AlertDialog.Builder(this)
+            .setTitle("Remove ${app.name}?")
+            .setMessage("This removes ${app.name} from the live Xcluice Play catalog.")
+            .setPositiveButton("Remove") { _, _ ->
+                DeveloperServerClient.deleteApp(this, app.id) { res ->
+                    res.onSuccess {
+                        Toast.makeText(this, "Removed ${app.name}", Toast.LENGTH_SHORT).show()
+                        DeveloperServerClient.fetchCommunityCatalog {
+                            renderContent(animate = false)
+                        }
+                    }.onFailure { err ->
+                        Toast.makeText(this, err.message ?: "Could not remove app", Toast.LENGTH_LONG).show()
+                    }
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    // ==================== UPLOAD APP OVERLAY SHEET ====================
+
+    private fun openUploadSheet(editingApp: StoreApp?) {
+        uploadSheetOpen = true
+        uploadBusy = false
+        uploadStatusText = ""
+        uploadStagedApk = null
+        uploadApkSizeBytes = 0L
+        uploadIconBitmap = null
+        uploadShotUris.clear()
+        uploadExistingShotUrls.clear()
+
+        if (editingApp != null) {
+            val live = StoreCatalog.getCached(editingApp.id)
+            uploadEditAppId = editingApp.id
+            uploadName = editingApp.name
+            uploadPackage = editingApp.candidatePackages.firstOrNull() ?: ""
+            uploadVersion = live?.versionTag ?: "v1.0.0"
+            uploadTab = editingApp.tab
+            uploadCategory = editingApp.category
+            uploadSummary = editingApp.summary
+            uploadWhatsNew = live?.whatsNew ?: ""
+            uploadExistingIconUrl = editingApp.remoteIconUrl ?: ""
+            uploadExistingShotUrls.addAll(live?.screenshotUrls.orEmpty())
+            uploadExternalLink = when {
+                editingApp.repoOwner.isNotBlank() && editingApp.repoName.isNotBlank() -> "${editingApp.repoOwner}/${editingApp.repoName}"
+                !live?.apkDownloadUrl.isNullOrBlank() -> live?.apkDownloadUrl ?: ""
+                else -> ""
+            }
+            uploadSourceMode = if (uploadExternalLink.isNotBlank()) "link" else "apk"
+        } else {
+            uploadEditAppId = null
+            uploadName = ""
+            uploadPackage = ""
+            uploadVersion = "v1.0.0"
+            uploadTab = "apps"
+            uploadCategory = "Tools"
+            uploadSummary = ""
+            uploadWhatsNew = ""
+            uploadExternalLink = ""
+            uploadExistingIconUrl = ""
+            uploadSourceMode = "apk"
+        }
+
+        renderUploadOverlay()
+        uploadOverlay.animate().cancel()
+        uploadOverlay.visibility = View.VISIBLE
+        uploadOverlay.translationY = dp(46).toFloat()
+        uploadOverlay.alpha = 0f
+        uploadOverlay.animate()
+            .translationY(0f)
+            .alpha(1f)
+            .setDuration(240L)
+            .setInterpolator(DecelerateInterpolator(1.4f))
+            .start()
+    }
+
+    private fun closeUploadSheet() {
+        uploadSheetOpen = false
+        uploadStagedApk?.let { if (it.exists()) it.delete() }
+        uploadStagedApk = null
+        uploadOverlay.animate().cancel()
+        uploadOverlay.animate()
+            .translationY(dp(36).toFloat())
+            .alpha(0f)
+            .setDuration(180L)
+            .setInterpolator(DecelerateInterpolator())
+            .withEndAction {
+                uploadOverlay.visibility = View.GONE
+                uploadOverlay.translationY = 0f
+                uploadOverlay.alpha = 1f
+            }
+            .start()
+    }
+
+    private fun renderUploadOverlay() {
+        uploadBody.removeAllViews()
+
+        // Source Mode Toggle: Upload APK from Phone | GitHub / Direct URL
+        val modeRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            background = roundedBg(cElevated(), 14)
+            setPadding(dp(4), dp(4), dp(4), dp(4))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(14)
+            }
+        }
+        listOf("apk" to "Upload APK File", "link" to "GitHub / Direct URL").forEach { (m, label) ->
+            val active = uploadSourceMode == m
+            modeRow.addView(TextView(this).apply {
+                text = label
+                textSize = 12.5f
+                typeface = Typeface.DEFAULT_BOLD
+                gravity = Gravity.CENTER
+                setTextColor(if (active) cText() else cSubText())
+                background = if (active) roundedBg(cCard(), 11, cBorder()) else null
+                setPadding(dp(8), dp(9), dp(8), dp(9))
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                setOnClickListener {
+                    if (!uploadBusy && uploadSourceMode != m) {
+                        uploadSourceMode = m
+                        renderUploadOverlay()
+                    }
+                }
+            })
+        }
+        uploadBody.addView(modeRow)
+
+        if (uploadSourceMode == "apk") {
+            val apkCard = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                background = rippleRounded(cSurface(), 16, cBorder())
+                setPadding(dp(14), dp(14), dp(14), dp(14))
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = dp(14)
+                }
+                setOnClickListener { if (!uploadBusy) pickApkFile() }
+            }
+            apkCard.addView(FrameLayout(this).apply {
+                background = roundedBg(cPlayTonal(), 14)
+                layoutParams = LinearLayout.LayoutParams(dp(44), dp(44)).apply { marginEnd = dp(12) }
+                addView(ImageView(this@MainActivity).apply {
+                    setImageResource(R.drawable.ic_upload)
+                    setColorFilter(cPlayGreen())
+                    layoutParams = FrameLayout.LayoutParams(dp(22), dp(22), Gravity.CENTER)
+                })
+            })
+            val apkCol = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            apkCol.addView(TextView(this).apply {
+                text = if (uploadStagedApk != null) "APK Ready (${StoreCatalog.formatBytes(uploadApkSizeBytes)})" else "Choose .apk from Phone"
+                setTextColor(cText())
+                textSize = 14f
+                typeface = Typeface.DEFAULT_BOLD
+            })
+            apkCol.addView(TextView(this).apply {
+                text = if (uploadStagedApk != null) {
+                    "Auto-read: ${uploadPackage.ifBlank { "APK loaded" }} · $uploadVersion"
+                } else {
+                    "Auto-fills app name, package, version & icon"
+                }
+                setTextColor(cSubText())
+                textSize = 12f
+            })
+            apkCard.addView(apkCol)
+            uploadBody.addView(apkCard)
+        } else {
+            uploadBody.addView(fieldLabel("GitHub Repo (owner/repo) or Direct .apk URL"))
+            uploadBody.addView(styledInput("e.g. Xcluice/MyApp or https://.../app.apk", uploadExternalLink) { uploadExternalLink = it })
+        }
+
+        // App Icon Row
+        val iconRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(2), 0, dp(14))
+        }
+        val iconPrev = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            background = roundedBg(cElevated(), 16, cBorder())
+            clipToOutline = true
+            layoutParams = LinearLayout.LayoutParams(dp(56), dp(56)).apply { marginEnd = dp(12) }
+            when {
+                uploadIconBitmap != null -> setImageBitmap(uploadIconBitmap)
+                uploadExistingIconUrl.isNotBlank() -> ScreenshotLoader.load(uploadExistingIconUrl, this)
+                else -> {
+                    setImageResource(R.drawable.ic_play_monochrome)
+                    setColorFilter(cSubText())
+                    setPadding(dp(12), dp(12), dp(12), dp(12))
+                }
+            }
+            setOnClickListener { if (!uploadBusy) pickImage(REQ_PICK_APP_ICON) }
+        }
+        iconRow.addView(iconPrev)
+        val iconTextCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        iconTextCol.addView(TextView(this).apply {
+            text = "App Icon"
+            setTextColor(cText())
+            textSize = 14f
+            typeface = Typeface.DEFAULT_BOLD
+        })
+        iconTextCol.addView(TextView(this).apply {
+            text = if (uploadIconBitmap != null) "Icon ready — tap to replace" else "Optional custom icon from gallery"
+            setTextColor(cSubText())
+            textSize = 12f
+        })
+        iconRow.addView(iconTextCol)
+        iconRow.addView(TextView(this).apply {
+            text = "Pick Icon"
+            setTextColor(cPlayGreen())
+            textSize = 12f
+            typeface = Typeface.DEFAULT_BOLD
+            background = rippleRounded(cPlayTonal(), 14)
+            setPadding(dp(12), dp(7), dp(12), dp(7))
+            setOnClickListener { if (!uploadBusy) pickImage(REQ_PICK_APP_ICON) }
+        })
+        uploadBody.addView(iconRow)
+
+        uploadBody.addView(fieldLabel("App Name"))
+        uploadBody.addView(styledInput("e.g. HyperNotes", uploadName) { uploadName = it })
+
+        uploadBody.addView(fieldLabel("Package Name"))
+        uploadBody.addView(styledInput("e.g. com.studio.hypernotes", uploadPackage) { uploadPackage = it })
+
+        uploadBody.addView(fieldLabel("Version"))
+        uploadBody.addView(styledInput("e.g. v1.0.0", uploadVersion) { uploadVersion = it })
+
+        // Tab & Category Picker
+        uploadBody.addView(fieldLabel("Store Section"))
+        val tabRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, 0, 0, dp(10))
+        }
+        listOf("apps" to "Apps", "games" to "Games").forEach { (t, lbl) ->
+            val active = uploadTab == t
+            tabRow.addView(TextView(this).apply {
+                text = lbl
+                textSize = 12.5f
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(if (active) cPlayTonalText() else cSubText())
+                background = rippleRounded(if (active) cPlayTonal() else cBg(), 12, if (active) null else cBorder())
+                setPadding(dp(16), dp(8), dp(16), dp(8))
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    marginEnd = dp(8)
+                }
+                setOnClickListener {
+                    if (!uploadBusy) {
+                        uploadTab = t
+                        uploadCategory = if (t == "games") "Action" else "Tools"
+                        renderUploadOverlay()
+                    }
+                }
+            })
+        }
+        uploadBody.addView(tabRow)
+
+        uploadBody.addView(fieldLabel("Category"))
+        val cats = if (uploadTab == "games") listOf("Action", "Strategy") else listOf("Tools", "Productivity", "Communication", "Personalization")
+        val catScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            setPadding(0, 0, 0, dp(12))
+        }
+        val catRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        cats.forEach { cat ->
+            val active = uploadCategory == cat
+            catRow.addView(TextView(this).apply {
+                text = cat
+                textSize = 12f
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(if (active) cPlayTonalText() else cSubText())
+                background = rippleRounded(if (active) cPlayTonal() else cBg(), 10, if (active) null else cBorder())
+                setPadding(dp(12), dp(7), dp(12), dp(7))
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    marginEnd = dp(8)
+                }
+                setOnClickListener {
+                    if (!uploadBusy) {
+                        uploadCategory = cat
+                        renderUploadOverlay()
+                    }
+                }
+            })
+        }
+        catScroll.addView(catRow)
+        uploadBody.addView(catScroll)
+
+        uploadBody.addView(fieldLabel("Description"))
+        uploadBody.addView(styledInput("What does your app do?", uploadSummary, multiLine = true) { uploadSummary = it })
+
+        uploadBody.addView(fieldLabel("What's New"))
+        uploadBody.addView(styledInput("Initial release highlights...", uploadWhatsNew, multiLine = true) { uploadWhatsNew = it })
+
+        // Screenshots Picker
+        val shotsHeader = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(4), 0, dp(8))
+        }
+        shotsHeader.addView(TextView(this).apply {
+            text = "Screenshots (${uploadExistingShotUrls.size + uploadShotUris.size}/4)"
+            setTextColor(cText())
+            textSize = 13f
+            typeface = Typeface.DEFAULT_BOLD
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        shotsHeader.addView(TextView(this).apply {
+            text = "+ Add Screenshots"
+            setTextColor(cPlayGreen())
+            textSize = 12f
+            typeface = Typeface.DEFAULT_BOLD
+            background = rippleRounded(cPlayTonal(), 14)
+            setPadding(dp(12), dp(6), dp(12), dp(6))
+            setOnClickListener { if (!uploadBusy) pickScreenshots() }
+        })
+        uploadBody.addView(shotsHeader)
+
+        if (uploadShotUris.isNotEmpty() || uploadExistingShotUrls.isNotEmpty()) {
+            val sScroll = HorizontalScrollView(this).apply {
+                isHorizontalScrollBarEnabled = false
+                setPadding(0, 0, 0, dp(14))
+            }
+            val sRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            uploadExistingShotUrls.forEach { url ->
+                val iv = ImageView(this).apply {
+                    scaleType = ImageView.ScaleType.CENTER_CROP
+                    background = roundedBg(cSurface(), 12, cBorder())
+                    clipToOutline = true
+                    layoutParams = LinearLayout.LayoutParams(dp(110), dp(74)).apply { marginEnd = dp(8) }
+                }
+                ScreenshotLoader.load(url, iv)
+                sRow.addView(iv)
+            }
+            uploadShotUris.forEach { uri ->
+                val iv = ImageView(this).apply {
+                    scaleType = ImageView.ScaleType.CENTER_CROP
+                    background = roundedBg(cSurface(), 12, cBorder())
+                    clipToOutline = true
+                    layoutParams = LinearLayout.LayoutParams(dp(110), dp(74)).apply { marginEnd = dp(8) }
+                    setImageURI(uri)
+                }
+                sRow.addView(iv)
+            }
+            sScroll.addView(sRow)
+            uploadBody.addView(sScroll)
+        }
+
+        if (uploadStatusText.isNotBlank()) {
+            uploadBody.addView(TextView(this).apply {
+                text = uploadStatusText
+                setTextColor(cPlayGreen())
+                textSize = 12.5f
+                typeface = Typeface.DEFAULT_BOLD
+                setPadding(0, dp(2), 0, dp(8))
+            })
+        }
+
+        val publishBtn = TextView(this).apply {
+            text = if (uploadBusy) uploadStatusText.ifBlank { "Publishing..." } else if (uploadEditAppId != null) "Save & Update Listing" else "Publish to Xcluice Play"
+            setTextColor(Color.WHITE)
+            textSize = 14.5f
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            background = rippleRounded(if (uploadBusy) cMuted() else cPlayGreen(), 22)
+            setPadding(dp(18), dp(13), dp(18), dp(13))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = dp(8)
+            }
+            setOnClickListener { submitPublishApp() }
+        }
+        attachPressSpring(publishBtn, 0.96f)
+        uploadBody.addView(publishBtn)
+    }
+
+    private fun submitPublishApp() {
+        if (uploadBusy) return
+        if (uploadName.trim().isBlank()) {
+            Toast.makeText(this, "Enter an app name", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (uploadSourceMode == "apk" && uploadStagedApk == null && uploadExternalLink.isBlank()) {
+            Toast.makeText(this, "Choose an .apk file from your phone first", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (uploadSourceMode == "link" && uploadExternalLink.trim().isBlank()) {
+            Toast.makeText(this, "Enter a GitHub repo or direct APK URL", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        uploadBusy = true
+        uploadStatusText = "Preparing upload..."
+        renderUploadOverlay()
+
+        val input = PublishAppInput(
+            existingId = uploadEditAppId,
+            name = uploadName,
+            packageName = uploadPackage,
+            versionName = uploadVersion,
+            tab = uploadTab,
+            category = uploadCategory,
+            summary = uploadSummary,
+            whatsNew = uploadWhatsNew,
+            stagedApkFile = if (uploadSourceMode == "apk") uploadStagedApk else null,
+            externalApkOrRepo = if (uploadSourceMode == "link") uploadExternalLink else uploadExternalLink,
+            iconBitmap = uploadIconBitmap,
+            existingIconUrl = uploadExistingIconUrl,
+            screenshotUris = uploadShotUris.toList(),
+            existingScreenshotUrls = uploadExistingShotUrls.toList()
+        )
+
+        DeveloperServerClient.publishApp(
+            context = this,
+            input = input,
+            onStatus = { status ->
+                uploadStatusText = status
+                renderUploadOverlay()
+            },
+            onResult = { res ->
+                uploadBusy = false
+                res.onSuccess {
+                    Toast.makeText(this, "${uploadName.trim()} published live to Xcluice Play!", Toast.LENGTH_LONG).show()
+                    closeUploadSheet()
+                    DeveloperServerClient.fetchCommunityCatalog {
+                        updateRealUpdateBadges()
+                        renderContent(animate = true)
+                    }
+                }.onFailure { err ->
+                    uploadStatusText = ""
+                    Toast.makeText(this, err.message ?: "Publish failed", Toast.LENGTH_LONG).show()
+                    renderUploadOverlay()
+                }
+            }
+        )
+    }
+
+    @Suppress("DEPRECATION")
+    private fun pickImage(requestCode: Int) {
+        val intent = Intent(Intent.ACTION_GET_CONTENT).apply {
+            type = "image/*"
+            addCategory(Intent.CATEGORY_OPENABLE)
+        }
+        startActivityForResult(Intent.createChooser(intent, "Select image"), requestCode)
+    }
+
+    @Suppress("DEPRECATION")
+    private fun pickScreenshots() {
+        val intent = Intent(Intent.ACTION_GET_CONTENT).apply {
+            type = "image/*"
+            putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+            addCategory(Intent.CATEGORY_OPENABLE)
+        }
+        startActivityForResult(Intent.createChooser(intent, "Select up to 4 screenshots"), REQ_PICK_APP_SHOTS)
+    }
+
+    @Suppress("DEPRECATION")
+    private fun pickApkFile() {
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "*/*"
+            putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("application/vnd.android.package-archive", "application/octet-stream", "*/*"))
+        }
+        startActivityForResult(intent, REQ_PICK_APP_APK)
+    }
+
+    private fun fieldLabel(text: String): TextView {
+        return TextView(this).apply {
+            this.text = text
+            setTextColor(cSubText())
+            textSize = 12f
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(2), 0, 0, dp(5))
+        }
+    }
+
+    private fun styledInput(
+        hintText: String,
+        initial: String,
+        isPassword: Boolean = false,
+        multiLine: Boolean = false,
+        onChange: (String) -> Unit
+    ): EditText {
+        return EditText(this).apply {
+            hint = hintText
+            setText(initial)
+            setTextColor(cText())
+            setHintTextColor(cMuted())
+            textSize = 14f
+            background = roundedBg(cSurface(), 12, cBorder())
+            setPadding(dp(12), dp(11), dp(12), dp(11))
+            if (isPassword) {
+                inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+                isSingleLine = true
+            } else if (multiLine) {
+                minLines = 3
+                gravity = Gravity.TOP or Gravity.START
+            } else {
+                isSingleLine = true
+            }
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(12)
+            }
+            addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                    onChange(s?.toString() ?: "")
+                }
+                override fun afterTextChanged(s: Editable?) {}
+            })
+        }
+    }
+
+    // ==================== STORE VIEWS ====================
+
     private fun renderForYouView(animate: Boolean) {
         var animIdx = 0
+        val all = StoreCatalog.allApps()
 
         val featured = StoreCatalog.APPS.filter { it.featured && (primaryTab != "games" || it.tab == "games") }
         contentContainer.addView(sectionHeader(
@@ -927,10 +2199,25 @@ class MainActivity : Activity() {
         heroScroll.addView(heroRow)
         contentContainer.addView(heroScroll)
 
+        // Community Developer Releases Shelf (appears live whenever any developer uploads an app!)
+        val community = StoreCatalog.communityApps.filter { primaryTab != "games" || it.tab == "games" }
+        if (community.isNotEmpty()) {
+            contentContainer.addView(sectionHeader(
+                "Developer Releases",
+                "Uploaded directly via Xcluice Play Developer Console"
+            ))
+            community.forEach { app ->
+                val row = buildAppRowCard(app)
+                if (animate) animateCardEnter(row, animIdx++)
+                contentContainer.addView(row)
+            }
+            contentContainer.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(1, dp(8)) })
+        }
+
         val shelfApps = if (primaryTab == "games") {
-            StoreCatalog.APPS.filter { it.tab == "games" }
+            all.filter { it.tab == "games" }
         } else {
-            StoreCatalog.APPS.filter { it.tab == "apps" }.take(10)
+            all.filter { it.tab == "apps" }.take(10)
         }
         contentContainer.addView(sectionHeaderWithArrow(
             if (primaryTab == "games") "All Xcluice Games" else "Recommended for you",
@@ -955,7 +2242,7 @@ class MainActivity : Activity() {
         contentContainer.addView(shelfScroll)
 
         if (primaryTab == "apps") {
-            val gamesList = StoreCatalog.APPS.filter { it.tab == "games" }
+            val gamesList = all.filter { it.tab == "games" }
             contentContainer.addView(sectionHeader("Xcluice Games", "Tap any game for screenshots, What's New & direct install"))
             gamesList.forEach { app ->
                 val row = buildAppRowCard(app)
@@ -964,13 +2251,13 @@ class MainActivity : Activity() {
             }
 
             contentContainer.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(1, dp(8)) })
-            contentContainer.addView(sectionHeader("All Android Apps (${StoreCatalog.APPS.size})", "Every signed APK built by Xcluice till today"))
-            StoreCatalog.APPS.forEach { app ->
+            contentContainer.addView(sectionHeader("All Android Apps (${all.size})", "Every signed APK on Xcluice Play"))
+            all.forEach { app ->
                 val row = buildAppRowCard(app)
                 contentContainer.addView(row)
             }
         } else {
-            val utilsList = StoreCatalog.APPS.filter { it.tab == "apps" }.take(8)
+            val utilsList = all.filter { it.tab == "apps" }.take(8)
             contentContainer.addView(sectionHeader("Essential Xcluice Utilities", "Tap any app for screenshots, What's New & direct install"))
             utilsList.forEach { app ->
                 val row = buildAppRowCard(app)
@@ -1204,6 +2491,7 @@ class MainActivity : Activity() {
     }
 
     private fun renderTopChartsView(animate: Boolean) {
+        val all = StoreCatalog.allApps()
         val filters = listOf("All", "Games", "Productivity", "Tools", "Communication", "Personalization")
         val chipScroll = HorizontalScrollView(this).apply {
             isHorizontalScrollBarEnabled = false
@@ -1236,9 +2524,9 @@ class MainActivity : Activity() {
         contentContainer.addView(chipScroll)
 
         val list = when (chartFilter) {
-            "All" -> if (primaryTab == "games") StoreCatalog.APPS.filter { it.tab == "games" } + StoreCatalog.APPS.filter { it.tab != "games" } else StoreCatalog.APPS
-            "Games" -> StoreCatalog.APPS.filter { it.tab == "games" }
-            else -> StoreCatalog.APPS.filter { it.category == chartFilter }
+            "All" -> if (primaryTab == "games") all.filter { it.tab == "games" } + all.filter { it.tab != "games" } else all
+            "Games" -> all.filter { it.tab == "games" }
+            else -> all.filter { it.category == chartFilter }
         }
 
         list.forEachIndexed { idx, app ->
@@ -1291,7 +2579,7 @@ class MainActivity : Activity() {
             ellipsize = TextUtils.TruncateAt.END
         })
         col.addView(TextView(this).apply {
-            text = "${app.category} · ${app.tags.take(2).joinToString(" · ")}"
+            text = "${app.developer} · ${app.category}"
             setTextColor(cSubText())
             textSize = 12f
             maxLines = 1
@@ -1315,9 +2603,10 @@ class MainActivity : Activity() {
     }
 
     private fun renderManageView(animate: Boolean) {
+        val all = StoreCatalog.allApps()
         val updates = getRealUpdatesList()
-        val installed = StoreCatalog.APPS.filter { ApkInstaller.resolveInstalledPackage(this, it) != null }
-        val wishListApps = StoreCatalog.APPS.filter { wishlist.contains(it.id) }
+        val installed = all.filter { ApkInstaller.resolveInstalledPackage(this, it) != null }
+        val wishListApps = all.filter { wishlist.contains(it.id) }
 
         val banner = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -1350,7 +2639,7 @@ class MainActivity : Activity() {
             typeface = Typeface.DEFAULT_BOLD
         })
         bannerText.addView(TextView(this).apply {
-            text = "${installed.size} installed on device · Verified signed APKs"
+            text = "${installed.size} installed · Auto-cleans APKs after install"
             setTextColor(cSubText())
             textSize = 12f
         })
@@ -1375,7 +2664,7 @@ class MainActivity : Activity() {
         when (subTab) {
             "Updates" -> {
                 if (updates.isEmpty()) {
-                    val empty = emptyStateCard("All apps are up to date", "Every installed Xcluice app matches its latest release.")
+                    val empty = emptyStateCard("All apps are up to date", "Every installed app matches its latest release.")
                     if (animate) animateCardEnter(empty, 1)
                     contentContainer.addView(empty)
                 } else {
@@ -1388,7 +2677,7 @@ class MainActivity : Activity() {
             }
             "Installed" -> {
                 if (installed.isEmpty()) {
-                    val empty = emptyStateCard("No Xcluice apps installed", "Install any Xcluice app from the Games or Apps tabs.")
+                    val empty = emptyStateCard("No apps installed", "Install any app from the Games or Apps tabs.")
                     if (animate) animateCardEnter(empty, 1)
                     contentContainer.addView(empty)
                 } else {
@@ -1494,7 +2783,7 @@ class MainActivity : Activity() {
             ellipsize = TextUtils.TruncateAt.END
         })
         infoCol.addView(TextView(this).apply {
-            text = "${app.category} · ${app.tags.firstOrNull() ?: "Native"}"
+            text = if (app.isCommunityApp) "${app.developer} · ${app.category}" else "${app.category} · ${app.tags.firstOrNull() ?: "Native"}"
             setTextColor(cSubText())
             textSize = 12f
             maxLines = 1
@@ -1731,15 +3020,33 @@ class MainActivity : Activity() {
             textSize = 22f
             typeface = Typeface.DEFAULT_BOLD
         })
-        titleCol.addView(TextView(this).apply {
+
+        // Developer row with optional company logo
+        val devRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(2), 0, dp(2))
+        }
+        if (!app.developerLogoUrl.isNullOrBlank()) {
+            val devLogo = ImageView(this).apply {
+                scaleType = ImageView.ScaleType.CENTER_CROP
+                background = roundedBg(cSurface(), 9)
+                clipToOutline = true
+                layoutParams = LinearLayout.LayoutParams(dp(18), dp(18)).apply { marginEnd = dp(6) }
+            }
+            ScreenshotLoader.load(app.developerLogoUrl, devLogo)
+            devRow.addView(devLogo)
+        }
+        devRow.addView(TextView(this).apply {
             text = app.developer
             setTextColor(cPlayGreen())
             textSize = 13.5f
             typeface = Typeface.DEFAULT_BOLD
-            setPadding(0, dp(2), 0, dp(2))
         })
+        titleCol.addView(devRow)
+
         titleCol.addView(TextView(this).apply {
-            text = "Signed APK • GitHub Releases"
+            text = if (app.isCommunityApp) "Published via Xcluice Developer Console" else "Signed APK • GitHub Releases"
             setTextColor(cSubText())
             textSize = 12f
         })
@@ -1765,7 +3072,7 @@ class MainActivity : Activity() {
         if (dlState.phase != DownloadPhase.IDLE) {
             val teleTv = TextView(this).apply {
                 text = when (dlState.phase) {
-                    DownloadPhase.PENDING -> "Connecting to GitHub Releases..."
+                    DownloadPhase.PENDING -> "Connecting..."
                     DownloadPhase.DOWNLOADING -> "Downloading ${dlState.percent}% (${StoreCatalog.formatBytes(dlState.downloadedBytes)} / ${StoreCatalog.formatBytes(dlState.totalBytes)}) · ${StoreCatalog.formatBytes(dlState.speedBytesPerSec)}/s"
                     DownloadPhase.PAUSED -> "Paused at ${dlState.percent}% (${StoreCatalog.formatBytes(dlState.downloadedBytes)} saved)"
                     DownloadPhase.INSTALLING -> "Opening Android package installer..."
@@ -1878,7 +3185,7 @@ class MainActivity : Activity() {
         })
         whatsNewCard.addView(wnHeader)
         whatsNewCard.addView(TextView(this).apply {
-            text = live?.whatsNew ?: "Signed release build published on GitHub Releases."
+            text = live?.whatsNew ?: "Signed release build published on Xcluice Play."
             setTextColor(cSubText())
             textSize = 13f
             setLineSpacing(dp(3).toFloat(), 1f)
@@ -1942,30 +3249,34 @@ class MainActivity : Activity() {
             layoutParams = LinearLayout.LayoutParams(dp(16), dp(16)).apply { marginEnd = dp(8) }
         })
         verifiedRow.addView(TextView(this).apply {
-            text = "Signed release build with seamless in-app updates"
+            text = "Auto-deletes temporary APK file right after install"
             setTextColor(cSubText())
             textSize = 12.5f
         })
         integrityCard.addView(verifiedRow)
 
-        val ghLink = live?.releasePageUrl ?: "https://github.com/${app.repoOwner}/${app.repoName}/releases/latest"
-        val linkRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            background = rippleRounded(Color.TRANSPARENT, 8)
-            setPadding(0, dp(4), 0, dp(4))
-            setOnClickListener { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(ghLink))) }
+        val releaseLink = live?.releasePageUrl ?: if (app.repoOwner.isNotBlank() && app.repoName.isNotBlank()) {
+            "https://github.com/${app.repoOwner}/${app.repoName}/releases/latest"
+        } else ""
+        if (releaseLink.isNotBlank()) {
+            val linkRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                background = rippleRounded(Color.TRANSPARENT, 8)
+                setPadding(0, dp(4), 0, dp(4))
+                setOnClickListener { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(releaseLink))) }
+            }
+            linkRow.addView(vectorIcon(R.drawable.ic_open_external, 16, cPlayGreen()).apply {
+                layoutParams = LinearLayout.LayoutParams(dp(16), dp(16)).apply { marginEnd = dp(8) }
+            })
+            linkRow.addView(TextView(this).apply {
+                text = if (releaseLink.contains("github.com")) "View release page on GitHub" else "Open direct download link"
+                setTextColor(cPlayGreen())
+                textSize = 12.5f
+                typeface = Typeface.DEFAULT_BOLD
+            })
+            integrityCard.addView(linkRow)
         }
-        linkRow.addView(vectorIcon(R.drawable.ic_open_external, 16, cPlayGreen()).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(16), dp(16)).apply { marginEnd = dp(8) }
-        })
-        linkRow.addView(TextView(this).apply {
-            text = "View release page on GitHub"
-            setTextColor(cPlayGreen())
-            textSize = 12.5f
-            typeface = Typeface.DEFAULT_BOLD
-        })
-        integrityCard.addView(linkRow)
         detailBody.addView(integrityCard)
     }
 
