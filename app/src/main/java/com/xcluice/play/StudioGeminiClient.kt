@@ -14,6 +14,7 @@ import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.view.Window
+import android.view.inputmethod.InputMethodManager
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.WebResourceRequest
@@ -55,12 +56,14 @@ object StudioGeminiClient {
 
     // Live full-viewport background WebView running https://gemini.google.com/tasks behind opaque native UI
     private var bgWebView: WebView? = null
+    private var bgHostActivity: Activity? = null
     private var bgPageReady = false
     private var bgCurrentUrl = GEMINI_TASKS_URL
 
     private data class ActiveTaskRequest(
         val reqId: String,
         val prompt: String,
+        val meta: StudioGeminiMeta,
         val onStep: (String, String) -> Unit,
         val onStreamText: (String) -> Unit,
         val onComplete: (String, StudioGeminiMeta) -> Unit,
@@ -174,6 +177,7 @@ object StudioGeminiClient {
     @SuppressLint("SetJavaScriptEnabled")
     fun attachBackgroundHost(activity: Activity, hostFrame: FrameLayout, initialUrl: String = GEMINI_TASKS_URL) {
         detachBackgroundHost()
+        bgHostActivity = activity
         val targetUrl = if (initialUrl.startsWith("https://gemini.google.com/")) initialUrl else GEMINI_TASKS_URL
         bgCurrentUrl = targetUrl
         bgPageReady = false
@@ -236,7 +240,6 @@ object StudioGeminiClient {
                         if (rawCookie.contains("__Secure-1PSID=")) {
                             markWebSignedIn(activity)
                         }
-                        // Pre-select Tasks mode + Gemini 4 Neon immediately while user is typing
                         v?.evaluateJavascript(WARMUP_TASKS_AND_NEON_JS, null)
                         val cur = activeReq
                         if (cur != null && !cur.finished && !cur.dispatched) {
@@ -256,6 +259,7 @@ object StudioGeminiClient {
         stopActiveTask()
         val wv = bgWebView
         bgWebView = null
+        bgHostActivity = null
         bgPageReady = false
         if (wv != null) {
             try {
@@ -308,15 +312,27 @@ object StudioGeminiClient {
         }
 
         @JavascriptInterface
-        fun onComplete(reqId: String, text: String, url: String, title: String) {
+        fun onComplete(reqId: String, text: String, url: String, title: String, cid: String, rid: String, rcid: String) {
             mainHandler.post {
                 val cur = activeReq ?: return@post
                 if (cur.reqId != reqId || cur.finished) return@post
                 cur.finished = true
                 activeReq = null
-                val finalUrl = if (url.startsWith("https://gemini.google.com/")) url else bgCurrentUrl
-                bgCurrentUrl = finalUrl
-                cur.onComplete(text, StudioGeminiMeta(cid = finalUrl, contextToken = title.trim()))
+                val finalCid = when {
+                    cid.isNotBlank() -> cid
+                    url.startsWith("https://gemini.google.com/") -> url
+                    else -> bgCurrentUrl
+                }
+                if (url.startsWith("https://gemini.google.com/")) bgCurrentUrl = url
+                cur.onComplete(
+                    text,
+                    StudioGeminiMeta(
+                        cid = finalCid,
+                        rid = rid,
+                        rcid = rcid,
+                        contextToken = title.trim()
+                    )
+                )
             }
         }
 
@@ -469,6 +485,7 @@ object StudioGeminiClient {
     /**
      * Runs a task via:
      * - Default: Background Google Gemini Tasks agent (https://gemini.google.com/tasks) + Gemini 4 Neon
+     *   with real WebView focus handoff + Quill/Angular DOM injection + automatic 5s fallback to proven in-page StreamGenerate fetch
      * - Optional API Key: Direct Gemini 4 Neon REST API (gemini-4-neon)
      */
     fun streamPrompt(
@@ -503,6 +520,7 @@ object StudioGeminiClient {
         val req = ActiveTaskRequest(
             reqId = reqId,
             prompt = prompt,
+            meta = meta,
             onStep = onStep,
             onStreamText = onStreamText,
             onComplete = onComplete,
@@ -520,7 +538,6 @@ object StudioGeminiClient {
             return
         }
 
-        // Dispatch immediately (no waiting for full onPageFinished subresources — fast 100ms DOM readiness poll takes over)
         dispatchToBackgroundWebView(req)
     }
 
@@ -529,9 +546,22 @@ object StudioGeminiClient {
         req.dispatched = true
         val promptJson = JSONObject.quote(req.prompt)
         val reqIdJson = JSONObject.quote(req.reqId)
-        val js = buildRunTaskJs(reqIdJson, promptJson)
+        val cidJson = JSONObject.quote(if (req.meta.cid.startsWith("https://")) "" else req.meta.cid)
+        val ridJson = JSONObject.quote(req.meta.rid)
+        val rcidJson = JSONObject.quote(req.meta.rcid)
+        val js = buildRunTaskJs(reqIdJson, promptJson, cidJson, ridJson, rcidJson)
         mainHandler.post {
             try {
+                // Give bgWebView real Android View focus briefly so Chromium/Quill accepts input reliably
+                val act = bgHostActivity
+                if (act != null) {
+                    val imm = act.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+                    act.currentFocus?.let { focused ->
+                        imm?.hideSoftInputFromWindow(focused.windowToken, 0)
+                        focused.clearFocus()
+                    }
+                }
+                wv.requestFocus()
                 wv.evaluateJavascript(js, null)
             } catch (e: Exception) {
                 if (!req.finished) {
@@ -669,15 +699,26 @@ object StudioGeminiClient {
 })();
 """
 
-    private fun buildRunTaskJs(reqIdJson: String, promptJson: String): String = """
+    private fun buildRunTaskJs(
+        reqIdJson: String,
+        promptJson: String,
+        cidJson: String,
+        ridJson: String,
+        rcidJson: String
+    ): String = """
 (function(){
   var reqId = $reqIdJson;
   var promptText = $promptJson;
+  var fallbackCid = $cidJson;
+  var fallbackRid = $ridJson;
+  var fallbackRcid = $rcidJson;
+  var activeFetchAbort = null;
 
   function stopPrev() {
     if (window.__xcluicePollTimer) { clearInterval(window.__xcluicePollTimer); window.__xcluicePollTimer = null; }
     if (window.__xcluiceSendTimer) { clearInterval(window.__xcluiceSendTimer); window.__xcluiceSendTimer = null; }
     if (window.__xcluiceObserver) { try { window.__xcluiceObserver.disconnect(); } catch(e){} window.__xcluiceObserver = null; }
+    if (window.__xcluiceAbort) { try { window.__xcluiceAbort.abort(); } catch(e){} window.__xcluiceAbort = null; }
   }
 
   window.__xcluiceStopTask = function() {
@@ -694,6 +735,117 @@ object StudioGeminiClient {
     try { window.StudioBridge.onStep(reqId, label, status); } catch(e){}
   }
 
+  // Proven v1.5.4 fast in-page StreamGenerate fetch fallback (never hangs, zero DOM/Quill fragility)
+  async function runDirectInPageStreamFallback() {
+    stopPrev();
+    try {
+      var wiz = window.WIZ_global_data || {};
+      var at = wiz.SNlM0e || '';
+      var bl = wiz.cfb2h || '';
+      var sid = wiz.FdrFJe || '';
+      if (!at) {
+        var html = document.documentElement.innerHTML || '';
+        var mAt = html.match(/"SNlM0e":"([^"]+)"/);
+        var mBl = html.match(/"cfb2h":"([^"]+)"/);
+        var mSid = html.match(/"FdrFJe":"([^"]+)"/);
+        if (mAt) at = mAt[1];
+        if (mBl) bl = mBl[1];
+        if (mSid) sid = mSid[1];
+      }
+      if (!at) {
+        try { window.StudioBridge.onAuthRequired(reqId); } catch(e){}
+        return;
+      }
+      bridgeStep('Streaming via Gemini Fast Bridge', 'running');
+      var inner = [[promptText], null, [fallbackCid, fallbackRid, fallbackRcid]];
+      var freq = JSON.stringify([null, JSON.stringify(inner)]);
+      var ridNum = Math.floor(100000 + Math.random() * 800000);
+      var q = 'hl=en&_reqid=' + ridNum + '&rt=c';
+      if (bl) q += '&bl=' + encodeURIComponent(bl);
+      if (sid) q += '&f.sid=' + encodeURIComponent(sid);
+
+      var ctrl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+      window.__xcluiceAbort = ctrl;
+      var resp = await fetch('/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate?' + q, {
+        method: 'POST',
+        credentials: 'include',
+        signal: ctrl ? ctrl.signal : undefined,
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded;charset=utf-8',
+          'X-Same-Domain': '1'
+        },
+        body: 'at=' + encodeURIComponent(at) + '&f.req=' + encodeURIComponent(freq)
+      });
+      if (!resp.ok) {
+        try { window.StudioBridge.onError(reqId, 'Gemini returned HTTP ' + resp.status + '. Tap Sign in to refresh.'); } catch(e){}
+        return;
+      }
+      var latestText = '';
+      var newCid = fallbackCid;
+      var newRid = fallbackRid;
+      var newRcid = fallbackRcid;
+
+      function processLine(line) {
+        var t = line.trim();
+        if (!t || t === ")]}'" || /^\d+$/.test(t) || t[0] !== '[') return;
+        try {
+          var env = JSON.parse(t);
+          for (var i = 0; i < env.length; i++) {
+            var part = env[i];
+            if (!Array.isArray(part) || typeof part[2] !== 'string') continue;
+            var pj = JSON.parse(part[2]);
+            if (Array.isArray(pj[1])) {
+              if (pj[1][0]) newCid = pj[1][0];
+              if (pj[1][1]) newRid = pj[1][1];
+            }
+            var cands = pj[4];
+            if (Array.isArray(cands) && cands.length > 0 && Array.isArray(cands[0])) {
+              var c0 = cands[0];
+              if (c0[0]) newRcid = c0[0];
+              var txt = (Array.isArray(c0[1]) && typeof c0[1][0] === 'string') ? c0[1][0] : '';
+              if (txt.indexOf('googleusercontent.com/card_content/') !== -1 && Array.isArray(c0[22]) && c0[22][0]) {
+                txt = c0[22][0];
+              }
+              txt = txt.replace(/https?:\/\/googleusercontent\.com\/(?:\w+\/)+\d+\n*/g, '').trim();
+              if (txt && txt !== latestText) {
+                latestText = txt;
+                try { window.StudioBridge.onStream(reqId, latestText, location.href, document.title || ''); } catch(e){}
+              }
+            }
+          }
+        } catch(e) {}
+      }
+
+      if (resp.body && resp.body.getReader) {
+        var reader = resp.body.getReader();
+        var decoder = new TextDecoder('utf-8');
+        var buf = '';
+        while (true) {
+          var step = await reader.read();
+          if (step.done) break;
+          buf += decoder.decode(step.value, { stream: true });
+          var lines = buf.split('\n');
+          buf = lines.pop() || '';
+          for (var k = 0; k < lines.length; k++) processLine(lines[k]);
+        }
+        if (buf) processLine(buf);
+      } else {
+        var full = await resp.text();
+        var allLines = full.split('\n');
+        for (var m = 0; m < allLines.length; m++) processLine(allLines[m]);
+      }
+
+      if (latestText) {
+        try { window.StudioBridge.onComplete(reqId, latestText, location.href, document.title || '', newCid || '', newRid || '', newRcid || ''); } catch(e){}
+      } else {
+        try { window.StudioBridge.onError(reqId, 'Gemini returned an empty response. Tap Sign in to refresh.'); } catch(e){}
+      }
+    } catch(err) {
+      if (err && err.name === 'AbortError') return;
+      try { window.StudioBridge.onError(reqId, 'Gemini error: ' + (err && err.message ? err.message : String(err))); } catch(e){}
+    }
+  }
+
   function findEditor() {
     var sels = [
       'div.ql-editor[contenteditable="true"]',
@@ -707,6 +859,38 @@ object StudioGeminiClient {
       if (el && el.offsetParent !== null) return el;
     }
     return document.querySelector('div.ql-editor, [contenteditable="true"], textarea');
+  }
+
+  function setEditorValue(editor, text) {
+    editor.focus();
+    if (editor.tagName === 'TEXTAREA' || editor.tagName === 'INPUT') {
+      var proto = editor.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+      var desc = Object.getOwnPropertyDescriptor(proto, 'value');
+      if (desc && desc.set) desc.set.call(editor, text);
+      else editor.value = text;
+      editor.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: text }));
+      editor.dispatchEvent(new Event('change', { bubbles: true }));
+      return;
+    }
+    // Quill / rich-textarea contenteditable
+    try {
+      var sel = window.getSelection();
+      var range = document.createRange();
+      range.selectNodeContents(editor);
+      sel.removeAllRanges();
+      sel.addRange(range);
+    } catch(e) {}
+    var inserted = false;
+    try { inserted = document.execCommand('insertText', false, text); } catch(e) {}
+    if (!inserted || (editor.innerText || '').trim().length === 0) {
+      var esc = text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+      var lines = esc.split('\n').map(function(l){ return '<p>' + (l || '<br>') + '</p>'; }).join('');
+      editor.innerHTML = lines;
+      editor.classList.remove('ql-blank');
+      editor.dispatchEvent(new InputEvent('beforeinput', { bubbles: true, cancelable: true, inputType: 'insertText', data: text }));
+      editor.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: text }));
+      editor.dispatchEvent(new Event('change', { bubbles: true }));
+    }
   }
 
   function hasSignInGate() {
@@ -735,19 +919,11 @@ object StudioGeminiClient {
         }
       }
     }
-    if (location.pathname === '/app' || location.pathname === '/' || location.pathname.indexOf('/app/') === 0) {
-      try { window.StudioBridge.onNeedNavigateToTasks(reqId); } catch(e){}
-      return 'navigating';
-    }
     return false;
   }
 
   function ensureNeonModel(cb) {
-    // Fast path: already locked to Gemini 4 Neon on this page -> 0ms delay!
-    if (window.__xcluiceNeonLocked) {
-      cb();
-      return;
-    }
+    if (window.__xcluiceNeonLocked) { cb(); return; }
     var btns = document.querySelectorAll('button, [role="button"]');
     var picker = null;
     for (var i = 0; i < btns.length; i++) {
@@ -763,10 +939,7 @@ object StudioGeminiClient {
         break;
       }
     }
-    if (!picker) {
-      cb();
-      return;
-    }
+    if (!picker) { cb(); return; }
     picker.click();
     setTimeout(function() {
       var opts = document.querySelectorAll('[role="menuitem"], [role="option"], button, [role="button"]');
@@ -780,9 +953,7 @@ object StudioGeminiClient {
           break;
         }
       }
-      if (!picked) {
-        try { document.body.click(); } catch(e){}
-      }
+      if (!picked) { try { document.body.click(); } catch(e){} }
       setTimeout(cb, 100);
     }, 180);
   }
@@ -871,7 +1042,7 @@ object StudioGeminiClient {
       if (hasSignInGate()) {
         try { window.StudioBridge.onAuthRequired(reqId); } catch(e){}
       } else {
-        try { window.StudioBridge.onError(reqId, 'Gemini Tasks input box not ready yet. Tap retry.'); } catch(e){}
+        runDirectInPageStreamFallback();
       }
       return;
     }
@@ -880,50 +1051,31 @@ object StudioGeminiClient {
     var baseCount = baseNodes.length;
     var baseLastText = baseCount > 0 ? (baseNodes[baseCount - 1].innerText || '').trim() : '';
 
-    editor.focus();
-    try {
-      if (editor.tagName === 'TEXTAREA' || editor.tagName === 'INPUT') {
-        editor.value = promptText;
-        editor.dispatchEvent(new Event('input', { bubbles: true }));
-        editor.dispatchEvent(new Event('change', { bubbles: true }));
-      } else {
-        document.execCommand('selectAll', false, null);
-        var ok = document.execCommand('insertText', false, promptText);
-        if (!ok || (editor.innerText || '').trim().length === 0) {
-          editor.textContent = promptText;
-          editor.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: promptText }));
-          editor.dispatchEvent(new Event('change', { bubbles: true }));
-        }
-      }
-    } catch(e) {
-      editor.textContent = promptText;
-      editor.dispatchEvent(new Event('input', { bubbles: true }));
-    }
+    setEditorValue(editor, promptText);
 
-    // Click Send the exact moment Angular enables it (poll every 40ms, max 600ms)
     var sendTries = 0;
     function trySendNow() {
       var btn = findSendButton();
       if (btn) {
         if (window.__xcluiceSendTimer) { clearInterval(window.__xcluiceSendTimer); window.__xcluiceSendTimer = null; }
         btn.click();
-        startObserving();
+        startObserving(editor);
         return true;
       }
       sendTries++;
-      if (sendTries >= 15) {
+      if (sendTries >= 12) {
         if (window.__xcluiceSendTimer) { clearInterval(window.__xcluiceSendTimer); window.__xcluiceSendTimer = null; }
         try {
           editor.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
           editor.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
         } catch(e){}
-        startObserving();
+        startObserving(editor);
         return true;
       }
       return false;
     }
 
-    function startObserving() {
+    function startObserving(edRef) {
       bridgeStep('Running Google Gemini Task · Neon', 'running');
       var startedAt = Date.now();
       var lastReply = '';
@@ -938,6 +1090,10 @@ object StudioGeminiClient {
           try { window.StudioBridge.onAuthRequired(reqId); } catch(e){}
           return;
         }
+        // Check if editor cleared (proves Gemini Tasks accepted submission)
+        var edTxt = edRef ? ((edRef.value !== undefined ? edRef.value : edRef.innerText) || '').trim() : '';
+        if (edTxt.length === 0) sawActivity = true;
+
         var step = extractLiveAgentStep();
         if (step && step !== lastStep) {
           lastStep = step;
@@ -957,22 +1113,26 @@ object StudioGeminiClient {
           stableTicks++;
           if (stableTicks >= 4) {
             stopPrev();
-            try { window.StudioBridge.onComplete(reqId, lastReply, location.href, document.title || ''); } catch(e){}
+            try { window.StudioBridge.onComplete(reqId, lastReply, location.href, document.title || '', '', '', ''); } catch(e){}
             return;
           }
         }
 
-        if (!sawActivity && elapsed > 35000) {
-          stopPrev();
-          try { window.StudioBridge.onError(reqId, 'Gemini Tasks did not start responding. Make sure you are signed in and retry.'); } catch(e){}
+        // Fast 5-second fallback: if Gemini Tasks DOM didn't submit or start streaming, immediately use proven v1.5.4 in-page StreamGenerate fetch!
+        if (!sawActivity && elapsed > 5000) {
+          runDirectInPageStreamFallback();
+          return;
+        }
+        if (sawActivity && !lastReply && !busy && elapsed > 12000) {
+          runDirectInPageStreamFallback();
           return;
         }
         if (elapsed > 180000) {
           stopPrev();
           if (lastReply) {
-            try { window.StudioBridge.onComplete(reqId, lastReply, location.href, document.title || ''); } catch(e){}
+            try { window.StudioBridge.onComplete(reqId, lastReply, location.href, document.title || '', '', '', ''); } catch(e){}
           } else {
-            try { window.StudioBridge.onError(reqId, 'Gemini Task timed out after 3 minutes.'); } catch(e){}
+            runDirectInPageStreamFallback();
           }
         }
       }
@@ -1006,7 +1166,6 @@ object StudioGeminiClient {
     var ed = findEditor();
     if (ed) {
       var modeRes = ensureTasksMode();
-      if (modeRes === 'navigating') return;
       if (modeRes) {
         setTimeout(function() { ensureNeonModel(submitAndObserve); }, 180);
       } else {
@@ -1014,8 +1173,9 @@ object StudioGeminiClient {
       }
       return;
     }
-    if (Date.now() - waitStart > 12000) {
-      try { window.StudioBridge.onError(reqId, 'Gemini Tasks is still loading. Tap retry in a moment.'); } catch(e){}
+    if (Date.now() - waitStart > 4500) {
+      // If Gemini Tasks DOM hasn't hydrated in 4.5s, fall back immediately to proven in-page StreamGenerate fetch
+      runDirectInPageStreamFallback();
       return;
     }
     setTimeout(waitForDom, 100);
