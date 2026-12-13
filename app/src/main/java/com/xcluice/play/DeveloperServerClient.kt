@@ -55,12 +55,17 @@ data class PublishAppInput(
 object DeveloperServerClient {
 
     private const val API_BASE = "https://xcluice.vercel.app/api/play"
+    private const val SUPABASE_REST_APPS_URL = "https://xcbqhpuvcjdmchbkrjsd.supabase.co/rest/v1/play_apps?select=*&order=updated_at.desc"
+    private const val SUPABASE_PUBLISHABLE_KEY = "sb_publishable_DDJhH8vB4roYrjrOxiigNQ_yfdqPhB4"
     private const val PREFS_NAME = "xcluice_play_dev_prefs"
+    private const val CATALOG_CACHE_KEY = "cached_community_catalog_json"
     private const val TOKEN_REFRESH_AGE_MS = 45L * 60L * 1000L // Refresh proactively before 60-min JWT expiry
 
     private val executor = Executors.newFixedThreadPool(3)
     private val mainHandler = Handler(Looper.getMainLooper())
     private val refreshLock = Any()
+    @Volatile
+    private var appContext: Context? = null
 
     fun getCurrentDeveloper(context: Context): DeveloperAccount? {
         val p = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -189,96 +194,184 @@ object DeveloperServerClient {
         return resp
     }
 
+    fun extractGitHubRepo(rawUrl: String?): Pair<String, String>? {
+        val raw = rawUrl?.trim().orEmpty()
+        if (raw.isBlank()) return null
+        val ghRegex = Regex("^https?://(?:www\\.)?github\\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)(?:/.*)?$", RegexOption.IGNORE_CASE)
+        val m = ghRegex.matchEntire(raw) ?: return null
+        val owner = m.groupValues[1]
+        val repo = m.groupValues[2].removeSuffix(".git")
+        if (owner.isBlank() || repo.isBlank()) return null
+        return owner to repo
+    }
+
+    private fun parseCatalogArray(arr: JSONArray): List<Pair<StoreApp, LiveReleaseInfo>> {
+        val parsed = ArrayList<Pair<StoreApp, LiveReleaseInfo>>()
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            val id = obj.optString("id", "")
+            if (id.isBlank()) continue
+            val name = obj.optString("name", "App")
+            val devName = obj.optString("developer", "Developer")
+            val devLogo = (obj.optString("developerLogoUrl", "").ifBlank { obj.optString("developer_logo_url", "") }).ifBlank { null }
+            val pkg = obj.optString("packageName", "").ifBlank { obj.optString("package_name", "") }
+            val version = obj.optString("versionTag", "").ifBlank { obj.optString("version_tag", "v1.0.0") }.ifBlank { "v1.0.0" }
+            val tab = if (obj.optString("tab", "apps") == "games") "games" else "apps"
+            val category = obj.optString("category", "Tools").ifBlank { "Tools" }
+            val summary = obj.optString("summary", "")
+            val whatsNew = obj.optString("whatsNew", "").ifBlank { obj.optString("whats_new", "Published on Xcluice Play.") }.ifBlank { "Published on Xcluice Play." }
+            val iconUrl = (obj.optString("iconUrl", "").ifBlank { obj.optString("icon_url", "") }).ifBlank { null }
+            val apkUrl = (obj.optString("apkDownloadUrl", "").ifBlank { obj.optString("apk_download_url", "") }).ifBlank { null }
+            val apkSize = if (obj.has("apkSizeBytes")) obj.optLong("apkSizeBytes", 0L) else obj.optLong("apk_size_bytes", 0L)
+            var repoOwner = obj.optString("repoOwner", "").ifBlank { obj.optString("repo_owner", "") }
+            var repoName = obj.optString("repoName", "").ifBlank { obj.optString("repo_name", "") }
+            val rawReleasePage = obj.optString("releasePageUrl", "").ifBlank { obj.optString("release_page_url", "") }
+
+            // Auto-detect GitHub owner/repo from GitHub .apk or release URLs so updates stay live automatically!
+            if (repoOwner.isBlank() || repoName.isBlank()) {
+                val inferred = extractGitHubRepo(apkUrl) ?: extractGitHubRepo(rawReleasePage)
+                if (inferred != null) {
+                    repoOwner = inferred.first
+                    repoName = inferred.second
+                }
+            }
+
+            val releasePage = rawReleasePage.ifBlank {
+                if (repoOwner.isNotBlank() && repoName.isNotBlank()) {
+                    "https://github.com/$repoOwner/$repoName/releases/latest"
+                } else {
+                    apkUrl ?: "https://xcluice.vercel.app"
+                }
+            }
+            val ownerId = obj.optString("ownerId", "").ifBlank { obj.optString("owner_id", "") }
+            val publishedAt = obj.optString("publishedAt", "").ifBlank { obj.optString("published_at", "") }
+
+            val shots = ArrayList<String>()
+            val sArr = obj.optJSONArray("screenshotUrls") ?: obj.optJSONArray("screenshot_urls")
+            if (sArr != null) {
+                for (j in 0 until sArr.length()) {
+                    val u = sArr.optString(j, "")
+                    if (u.isNotBlank()) shots.add(u)
+                }
+            }
+
+            val tags = ArrayList<String>()
+            val tArr = obj.optJSONArray("tags")
+            if (tArr != null) {
+                for (j in 0 until tArr.length()) {
+                    val t = tArr.optString(j, "")
+                    if (t.isNotBlank()) tags.add(t)
+                }
+            }
+            if (tags.isEmpty()) tags.add(category)
+
+            val storeApp = StoreApp(
+                id = id,
+                name = name,
+                developer = devName,
+                repoOwner = repoOwner,
+                repoName = repoName,
+                candidatePackages = if (pkg.isNotBlank()) listOf(pkg) else emptyList(),
+                tab = tab,
+                category = category,
+                summary = summary,
+                tags = tags,
+                iconRes = R.drawable.ic_play_monochrome,
+                defaultScreenshots = shots,
+                isPublicRelease = true,
+                remoteIconUrl = iconUrl,
+                developerLogoUrl = devLogo,
+                isCommunityApp = true,
+                ownerId = ownerId
+            )
+
+            val releaseInfo = LiveReleaseInfo(
+                versionTag = version,
+                releaseName = name,
+                whatsNew = whatsNew,
+                apkDownloadUrl = apkUrl,
+                apkFileName = "$id.apk",
+                apkSizeBytes = apkSize,
+                publishedAt = publishedAt,
+                screenshotUrls = shots,
+                releasePageUrl = releasePage
+            )
+
+            parsed.add(storeApp to releaseInfo)
+        }
+        return parsed
+    }
+
+    fun preloadCachedCatalog(context: Context) {
+        appContext = context.applicationContext
+        try {
+            val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .getString(CATALOG_CACHE_KEY, null)
+            if (!raw.isNullOrBlank()) {
+                val arr = JSONArray(raw)
+                val parsed = parseCatalogArray(arr)
+                if (parsed.isNotEmpty()) {
+                    StoreCatalog.setCommunityApps(parsed)
+                }
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun fetchDirectSupabaseCatalog(): JSONArray? {
+        return try {
+            val conn = (URL(SUPABASE_REST_APPS_URL).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 8000
+                readTimeout = 10000
+                setRequestProperty("apikey", SUPABASE_PUBLISHABLE_KEY)
+                setRequestProperty("Accept", "application/json")
+                setRequestProperty("User-Agent", "XcluicePlay-Android/1.4")
+            }
+            val code = conn.responseCode
+            if (code in 200..299) {
+                val text = conn.inputStream.bufferedReader().use { it.readText() }
+                JSONArray(text)
+            } else {
+                null
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     fun fetchCommunityCatalog(onDone: (Boolean) -> Unit) {
         executor.execute {
             try {
-                val resp = apiGet("$API_BASE?action=catalog")
-                if (resp.optBoolean("ok", false)) {
-                    val arr = resp.optJSONArray("apps") ?: JSONArray()
-                    val parsed = ArrayList<Pair<StoreApp, LiveReleaseInfo>>()
-                    for (i in 0 until arr.length()) {
-                        val obj = arr.optJSONObject(i) ?: continue
-                        val id = obj.optString("id", "")
-                        if (id.isBlank()) continue
-                        val name = obj.optString("name", "App")
-                        val devName = obj.optString("developer", "Developer")
-                        val devLogo = obj.optString("developerLogoUrl", "").ifBlank { null }
-                        val pkg = obj.optString("packageName", "")
-                        val version = obj.optString("versionTag", "v1.0.0")
-                        val tab = if (obj.optString("tab", "apps") == "games") "games" else "apps"
-                        val category = obj.optString("category", "Tools")
-                        val summary = obj.optString("summary", "")
-                        val whatsNew = obj.optString("whatsNew", "Published on Xcluice Play.")
-                        val iconUrl = obj.optString("iconUrl", "").ifBlank { null }
-                        val apkUrl = obj.optString("apkDownloadUrl", "").ifBlank { null }
-                        val apkSize = obj.optLong("apkSizeBytes", 0L)
-                        val repoOwner = obj.optString("repoOwner", "")
-                        val repoName = obj.optString("repoName", "")
-                        val releasePage = obj.optString("releasePageUrl", "").ifBlank {
-                            if (repoOwner.isNotBlank() && repoName.isNotBlank()) {
-                                "https://github.com/$repoOwner/$repoName/releases/latest"
-                            } else {
-                                apkUrl ?: "https://xcluice.vercel.app"
-                            }
-                        }
-                        val ownerId = obj.optString("ownerId", "")
-                        val publishedAt = obj.optString("publishedAt", "")
-
-                        val shots = ArrayList<String>()
-                        val sArr = obj.optJSONArray("screenshotUrls")
-                        if (sArr != null) {
-                            for (j in 0 until sArr.length()) {
-                                val u = sArr.optString(j, "")
-                                if (u.isNotBlank()) shots.add(u)
-                            }
-                        }
-
-                        val tags = ArrayList<String>()
-                        val tArr = obj.optJSONArray("tags")
-                        if (tArr != null) {
-                            for (j in 0 until tArr.length()) {
-                                val t = tArr.optString(j, "")
-                                if (t.isNotBlank()) tags.add(t)
-                            }
-                        }
-                        if (tags.isEmpty()) tags.add(category)
-
-                        val storeApp = StoreApp(
-                            id = id,
-                            name = name,
-                            developer = devName,
-                            repoOwner = repoOwner,
-                            repoName = repoName,
-                            candidatePackages = if (pkg.isNotBlank()) listOf(pkg) else emptyList(),
-                            tab = tab,
-                            category = category,
-                            summary = summary,
-                            tags = tags,
-                            iconRes = R.drawable.ic_play_monochrome,
-                            defaultScreenshots = shots,
-                            isPublicRelease = true,
-                            remoteIconUrl = iconUrl,
-                            developerLogoUrl = devLogo,
-                            isCommunityApp = true,
-                            ownerId = ownerId
-                        )
-
-                        val releaseInfo = LiveReleaseInfo(
-                            versionTag = version,
-                            releaseName = name,
-                            whatsNew = whatsNew,
-                            apkDownloadUrl = apkUrl,
-                            apkFileName = "$id.apk",
-                            apkSizeBytes = apkSize,
-                            publishedAt = publishedAt,
-                            screenshotUrls = shots,
-                            releasePageUrl = releasePage
-                        )
-
-                        parsed.add(storeApp to releaseInfo)
+                // Fast path: direct single-hop read to Supabase Mumbai (skips US Vercel detour!)
+                var arr = fetchDirectSupabaseCatalog()
+                // Fallback: Vercel /api/play?action=catalog
+                if (arr == null) {
+                    val resp = apiGet("$API_BASE?action=catalog")
+                    if (resp.optBoolean("ok", false)) {
+                        arr = resp.optJSONArray("apps") ?: JSONArray()
                     }
+                }
+                if (arr != null) {
+                    val ctx = appContext
+                    if (ctx != null) {
+                        ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                            .edit()
+                            .putString(CATALOG_CACHE_KEY, arr.toString())
+                            .apply()
+                    }
+                    val parsed = parseCatalogArray(arr)
                     StoreCatalog.setCommunityApps(parsed)
                     mainHandler.post { onDone(true) }
+
+                    // Refresh live GitHub releases for any community app linked to a GitHub repo or GitHub .apk URL
+                    parsed.forEach { (app, _) ->
+                        if (app.repoOwner.isNotBlank() && app.repoName.isNotBlank()) {
+                            StoreCatalog.fetchReleaseAsync(app, forceRefresh = true) {
+                                mainHandler.post { onDone(true) }
+                            }
+                        }
+                    }
                 } else {
                     mainHandler.post { onDone(false) }
                 }
@@ -485,14 +578,14 @@ object DeveloperServerClient {
                     if (raw.startsWith("http", ignoreCase = true) && !raw.contains("github.com/", ignoreCase = true)) {
                         apkUrl = raw
                         releasePageUrl = raw
-                    } else if (raw.endsWith(".apk", ignoreCase = true)) {
-                        apkUrl = raw
-                        releasePageUrl = raw
                     } else if (ghMatch != null) {
                         repoOwner = ghMatch.groupValues[1]
                         repoName = ghMatch.groupValues[2].removeSuffix(".git")
                         releasePageUrl = "https://github.com/$repoOwner/$repoName/releases/latest"
-                    } else if (raw.startsWith("http", ignoreCase = true)) {
+                        if (raw.endsWith(".apk", ignoreCase = true)) {
+                            apkUrl = raw
+                        }
+                    } else if (raw.endsWith(".apk", ignoreCase = true) || raw.startsWith("http", ignoreCase = true)) {
                         apkUrl = raw
                         releasePageUrl = raw
                     }

@@ -370,7 +370,15 @@ object StoreCatalog {
         synchronized(cache) {
             items.forEach { (app, release) ->
                 communityApps.add(app)
-                cache[app.id] = release
+                val existing = cache[app.id]
+                val hasGitHubRepo = app.repoOwner.isNotBlank() && app.repoName.isNotBlank()
+                // Preserve an already-fetched live GitHub release if present, while updating screenshots if changed
+                if (existing != null && hasGitHubRepo && existing.releasePageUrl.contains("github.com/", ignoreCase = true) && existing.versionTag != release.versionTag) {
+                    val mergedShots = if (release.screenshotUrls.isNotEmpty()) release.screenshotUrls else existing.screenshotUrls
+                    cache[app.id] = existing.copy(screenshotUrls = mergedShots)
+                } else {
+                    cache[app.id] = release
+                }
             }
         }
     }
@@ -381,6 +389,7 @@ object StoreCatalog {
     fun getCached(appId: String): LiveReleaseInfo? = synchronized(cache) { cache[appId] }
 
     fun preloadBundledSnapshot(context: Context) {
+        DeveloperServerClient.preloadCachedCatalog(context)
         try {
             val raw = context.assets.open("catalog_releases.json").bufferedReader().use { it.readText() }
             val root = JSONObject(raw)
@@ -421,7 +430,9 @@ object StoreCatalog {
     ) {
         if (app.isCommunityApp) {
             val cached = getCached(app.id)
-            if (cached != null && (!cached.apkDownloadUrl.isNullOrBlank() || app.repoOwner.isBlank() || app.repoName.isBlank())) {
+            val hasGitHubRepo = app.repoOwner.isNotBlank() && app.repoName.isNotBlank()
+            // Only short-circuit for non-GitHub community apps; GitHub-linked apps auto-track latest release!
+            if (cached != null && !hasGitHubRepo) {
                 onResult(cached)
                 return
             }
@@ -523,19 +534,27 @@ object StoreCatalog {
                 if (!screenshots.contains(url)) screenshots.add(url)
             }
 
-            if (screenshots.isEmpty()) {
-                screenshots.addAll(app.defaultScreenshots)
+            val finalScreenshots = if (app.isCommunityApp && app.defaultScreenshots.isNotEmpty()) {
+                app.defaultScreenshots
+            } else if (screenshots.isEmpty()) {
+                app.defaultScreenshots
+            } else {
+                screenshots
             }
+
+            val fallbackCached = getCached(app.id)
+            val resolvedApkUrl = apkUrl ?: fallbackCached?.apkDownloadUrl
+            val resolvedApkSize = if (apkSize > 0L) apkSize else (fallbackCached?.apkSizeBytes ?: 0L)
 
             return LiveReleaseInfo(
                 versionTag = tag,
                 releaseName = name,
                 whatsNew = notes,
-                apkDownloadUrl = apkUrl,
-                apkFileName = apkName,
-                apkSizeBytes = apkSize,
+                apkDownloadUrl = resolvedApkUrl,
+                apkFileName = apkName ?: fallbackCached?.apkFileName,
+                apkSizeBytes = resolvedApkSize,
                 publishedAt = published,
-                screenshotUrls = screenshots.take(6),
+                screenshotUrls = finalScreenshots.take(6),
                 releasePageUrl = json.optString("html_url", releasePage)
             )
         } catch (_: Exception) {
