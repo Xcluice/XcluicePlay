@@ -29,9 +29,17 @@ jobs:
         uses: gradle/actions/setup-gradle@v3
         with:
           gradle-version: 8.7
+          cache-disabled: true
 
       - name: Build Signed Release APK
-        run: gradle assembleRelease --no-daemon
+        run: |
+          set -o pipefail
+          if ! gradle assembleRelease --no-daemon --console=plain 2>&1 | tee gradle_build.log; then
+            grep -E "(^e: |FAILURE:|What went wrong:|Execution failed|error:)" gradle_build.log | head -n 30 | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+            exit 1
+          fi
 
       - name: Prepare Release Artifact
         run: |
