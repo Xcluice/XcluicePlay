@@ -1,11 +1,13 @@
 package com.xcluice.play
 
+import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.Dialog
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Typeface
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.view.Gravity
@@ -13,23 +15,22 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.Window
 import android.webkit.CookieManager
+import android.webkit.JavascriptInterface
+import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.TextView
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.BufferedReader
-import java.io.InputStreamReader
 import java.io.OutputStreamWriter
+import java.lang.ref.WeakReference
 import java.net.HttpURLConnection
 import java.net.URL
-import java.net.URLEncoder
-import java.util.UUID
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
-import kotlin.random.Random
 
 data class StudioGeminiMeta(
     val cid: String = "",
@@ -38,78 +39,75 @@ data class StudioGeminiMeta(
     val contextToken: String = ""
 )
 
-data class StudioModelOption(
-    val id: String,
-    val label: String,
-    val modelHash: String?,
-    val modelNumber: Int?
-)
-
 object StudioGeminiClient {
     private const val PREFS = "xcluice_studio_gemini_prefs"
-    private const val INIT_URL = "https://gemini.google.com/app"
-    private const val GENERATE_URL =
-        "https://gemini.google.com/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate"
-    private const val USER_AGENT =
-        "Mozilla/5.0 (Linux; Android 10; Pixel 4) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
-
-    private val snlmRegex = Regex("\"SNlM0e\":\"([^\"]+)\"")
-    private val blRegex = Regex("\"cfb2h\":\"([^\"]+)\"")
-    private val sidRegex = Regex("\"FdrFJe\":\"([^\"]+)\"")
-    private val artifactsRegex = Regex("https?://googleusercontent\\.com/(?:\\w+/)+\\d+\\n*")
+    private const val GEMINI_APP_URL = "https://gemini.google.com/app"
+    private const val SIGN_IN_URL =
+        "https://accounts.google.com/ServiceLogin?continue=https%3A%2F%2Fgemini.google.com%2Fapp&hl=en"
 
     private val executor = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
 
-    @Volatile private var accessToken: String = ""
-    @Volatile private var buildLabel: String = ""
-    @Volatile private var sessionId: String = ""
-    @Volatile private var extraCookies: MutableMap<String, String> = mutableMapOf()
-    @Volatile private var initializedForKey: String = ""
-    @Volatile private var reqCounter: Int = Random.nextInt(100000, 900000)
+    private var hiddenWebViewRef: WeakReference<WebView>? = null
+    private var hiddenHostRef: WeakReference<Activity>? = null
+    private var hiddenPageReady = false
+    private var pendingRun: (() -> Unit)? = null
 
-    val models: List<StudioModelOption> = listOf(
-        StudioModelOption("auto", "Auto", null, null),
-        StudioModelOption("gemini-flash", "Flash", "fbb127bbb056c959", 1),
-        StudioModelOption("gemini-pro", "Pro", "9d8ca3786ebdfbea", 3)
-    )
+    private var activeOnStream: ((String) -> Unit)? = null
+    private var activeOnComplete: ((String, StudioGeminiMeta) -> Unit)? = null
+    private var activeOnError: ((String) -> Unit)? = null
+    private var activeInFlight = AtomicBoolean(false)
+
+    // Multi-turn history for optional Gemini API key mode
+    private val apiHistory = ArrayList<Pair<String, String>>()
+
+    /** Uses the real Android device UA (never spoofing Pixel 4) while stripping only the '; wv' WebView marker. */
+    fun getDeviceUserAgent(context: Context): String {
+        return try {
+            val raw = WebSettings.getDefaultUserAgent(context)
+            raw.replace("; wv)", ")")
+                .replace("Version/4.0 ", "")
+        } catch (_: Exception) {
+            "Mozilla/5.0 (Linux; Android ${Build.VERSION.RELEASE}; ${Build.MODEL}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+        }
+    }
 
     fun isSignedIn(context: Context): Boolean {
         val p = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        return !p.getString("psid", "").isNullOrBlank()
+        if (!p.getString("api_key", "").isNullOrBlank()) return true
+        if (p.getBoolean("web_signed_in", false)) return true
+        val raw = try {
+            CookieManager.getInstance().getCookie("https://gemini.google.com").orEmpty()
+        } catch (_: Exception) {
+            ""
+        }
+        return raw.contains("__Secure-1PSID=") || !p.getString("psid", "").isNullOrBlank()
     }
 
-    fun getSelectedModel(context: Context): String {
+    fun getApiKey(context: Context): String {
         return context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .getString("model", "auto") ?: "auto"
+            .getString("api_key", "").orEmpty().trim()
     }
 
-    fun setSelectedModel(context: Context, modelId: String) {
+    fun setApiKey(context: Context, key: String) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-            .putString("model", modelId).apply()
-    }
-
-    fun saveCookies(context: Context, psid: String, psidts: String, rawCookies: String) {
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-            .putString("psid", psid.trim())
-            .putString("psidts", psidts.trim())
-            .putString("rawCookies", rawCookies.trim())
+            .putString("api_key", key.trim())
             .apply()
-        initializedForKey = ""
-        accessToken = ""
-        buildLabel = ""
-        sessionId = ""
-        extraCookies.clear()
+    }
+
+    fun getEngineLabel(context: Context): String {
+        return if (getApiKey(context).isNotBlank()) "gemini-2.5-flash (api)"
+        else if (isSignedIn(context)) "gemini (google)"
+        else "disconnected"
     }
 
     fun signOut(context: Context) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-            .remove("psid").remove("psidts").remove("rawCookies").apply()
-        initializedForKey = ""
-        accessToken = ""
-        buildLabel = ""
-        sessionId = ""
-        extraCookies.clear()
+            .remove("psid").remove("psidts").remove("rawCookies")
+            .putBoolean("web_signed_in", false)
+            .apply()
+        apiHistory.clear()
+        destroyHiddenWebView()
         try {
             CookieManager.getInstance().removeAllCookies(null)
             CookieManager.getInstance().flush()
@@ -117,60 +115,56 @@ object StudioGeminiClient {
         }
     }
 
-    private fun parseCookieMap(raw: String?): Map<String, String> {
-        val out = LinkedHashMap<String, String>()
-        raw.orEmpty().split(";").forEach { part ->
-            val i = part.indexOf('=')
-            if (i > 0) out[part.substring(0, i).trim()] = part.substring(i + 1).trim()
-        }
-        return out
-    }
-
-    private fun buildCookieHeader(context: Context): String {
-        val p = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        val map = LinkedHashMap<String, String>()
-        map.putAll(parseCookieMap(p.getString("rawCookies", "")))
-        map.putAll(extraCookies)
-        val psid = p.getString("psid", "").orEmpty().trim()
-        val psidts = p.getString("psidts", "").orEmpty().trim()
-        if (psid.isNotBlank()) map["__Secure-1PSID"] = psid
-        if (psidts.isNotBlank()) map["__Secure-1PSIDTS"] = psidts
-        return map.entries.joinToString("; ") { "${it.key}=${it.value}" }
-    }
-
-    private fun captureResponseCookies(conn: HttpURLConnection) {
-        val headers = conn.headerFields["Set-Cookie"] ?: conn.headerFields["set-cookie"] ?: return
-        for (raw in headers) {
-            val pair = raw.substringBefore(";").trim()
-            val eq = pair.indexOf('=')
-            if (eq > 0) {
-                val k = pair.substring(0, eq).trim()
-                val v = pair.substring(eq + 1).trim()
-                if (k.isNotEmpty() && v.isNotEmpty()) extraCookies[k] = v
+    fun resetSession(activity: Activity) {
+        apiHistory.clear()
+        activeInFlight.set(false)
+        mainHandler.post {
+            val wv = hiddenWebViewRef?.get()
+            if (wv != null) {
+                hiddenPageReady = false
+                wv.loadUrl(GEMINI_APP_URL)
             }
         }
     }
 
-    /** One-time modal Google Sign-In sheet; captures Gemini session cookies and immediately closes. */
+    private fun destroyHiddenWebView() {
+        mainHandler.post {
+            try {
+                val wv = hiddenWebViewRef?.get()
+                (wv?.parent as? ViewGroup)?.removeView(wv)
+                wv?.destroy()
+            } catch (_: Exception) {
+            }
+            hiddenWebViewRef = null
+            hiddenHostRef = null
+            hiddenPageReady = false
+        }
+    }
+
+    /** One-time modal Google Sign-In sheet using the user's real device User-Agent. */
+    @SuppressLint("SetJavaScriptEnabled")
     fun showGoogleSignInDialog(activity: Activity, isDark: Boolean, onSignedIn: () -> Unit) {
         val dialog = Dialog(activity, android.R.style.Theme_Material_NoActionBar)
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
 
-        val bg = if (isDark) 0xFF0F1419.toInt() else 0xFFFFFFFF.toInt()
-        val textCol = if (isDark) 0xFFF3F4F6.toInt() else 0xFF111827.toInt()
+        val bg = if (isDark) 0xFF111110.toInt() else 0xFFF7F6F2.toInt()
+        val textCol = if (isDark) 0xFFECEAE4.toInt() else 0xFF1C1B18.toInt()
         val d = activity.resources.displayMetrics.density
         fun dp(v: Int) = (v * d).toInt()
 
         val root = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(bg)
-            layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
         }
 
         val topBar = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(12), dp(10), dp(12), dp(10))
+            setPadding(dp(12), dp(12), dp(12), dp(12))
             setBackgroundColor(bg)
         }
         val closeBtn = TextView(activity).apply {
@@ -181,14 +175,14 @@ object StudioGeminiClient {
             setOnClickListener { dialog.dismiss() }
         }
         val titleTv = TextView(activity).apply {
-            text = "Sign in with Google Gemini"
-            textSize = 16.5f
-            typeface = Typeface.DEFAULT_BOLD
+            text = "✳ Connect Google Gemini"
+            textSize = 15.5f
+            typeface = Typeface.MONOSPACE
             setTextColor(textCol)
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
         val spinner = ProgressBar(activity).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(22), dp(22))
+            layoutParams = LinearLayout.LayoutParams(dp(20), dp(20))
             isIndeterminate = true
         }
         topBar.addView(closeBtn)
@@ -197,11 +191,14 @@ object StudioGeminiClient {
         root.addView(topBar)
 
         val done = AtomicBoolean(false)
+        val ua = getDeviceUserAgent(activity)
+
         val webView = WebView(activity).apply {
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
-            settings.userAgentString = USER_AGENT
+            settings.databaseEnabled = true
+            settings.userAgentString = ua
             val cm = CookieManager.getInstance()
             cm.setAcceptCookie(true)
             cm.setAcceptThirdPartyCookies(this, true)
@@ -214,269 +211,376 @@ object StudioGeminiClient {
                 override fun onPageFinished(view: WebView?, url: String?) {
                     spinner.visibility = View.GONE
                     if (done.get()) return
+                    val u = url.orEmpty()
                     val raw = CookieManager.getInstance().getCookie("https://gemini.google.com").orEmpty()
-                    val ck = parseCookieMap(raw)
-                    val psid = ck["__Secure-1PSID"]
-                    if (!psid.isNullOrBlank() && (url ?: "").contains("gemini.google.com")) {
+                    if (u.contains("gemini.google.com") && !u.contains("accounts.google.com") && raw.contains("__Secure-1PSID=")) {
                         if (done.compareAndSet(false, true)) {
                             CookieManager.getInstance().flush()
-                            saveCookies(activity, psid, ck["__Secure-1PSIDTS"].orEmpty(), raw)
+                            activity.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                                .putBoolean("web_signed_in", true)
+                                .apply()
                             dialog.dismiss()
+                            destroyHiddenWebView()
+                            ensureHiddenWebView(activity)
                             onSignedIn()
                         }
                     }
                 }
             }
-            loadUrl("https://accounts.google.com/ServiceLogin?continue=https%3A%2F%2Fgemini.google.com%2Fapp&hl=en")
+            loadUrl(SIGN_IN_URL)
         }
         root.addView(webView)
         dialog.setOnDismissListener {
-            try { webView.destroy() } catch (_: Exception) {}
+            try {
+                webView.destroy()
+            } catch (_: Exception) {
+            }
         }
         dialog.setContentView(root)
         dialog.show()
     }
 
-    private fun initSessionBlocking(context: Context, force: Boolean = false): Pair<Boolean, String> {
-        val p = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        val psid = p.getString("psid", "").orEmpty().trim()
-        val psidts = p.getString("psidts", "").orEmpty().trim()
-        val rawLen = p.getString("rawCookies", "").orEmpty().length
-        val key = "$psid|$psidts|$rawLen"
-        if (!force && initializedForKey == key && (buildLabel.isNotBlank() || accessToken.isNotBlank())) {
-            return true to "ready"
+    @SuppressLint("SetJavaScriptEnabled", "AddJavascriptInterface")
+    private fun ensureHiddenWebView(activity: Activity): WebView {
+        val existing = hiddenWebViewRef?.get()
+        val sameHost = hiddenHostRef?.get() === activity
+        if (existing != null && sameHost && existing.parent != null) {
+            return existing
         }
-        if (force) {
-            extraCookies.clear()
-            accessToken = ""
-            buildLabel = ""
-            sessionId = ""
+        try {
+            (existing?.parent as? ViewGroup)?.removeView(existing)
+            existing?.destroy()
+        } catch (_: Exception) {
         }
-        var conn: HttpURLConnection? = null
-        return try {
-            conn = (URL(INIT_URL).openConnection() as HttpURLConnection).apply {
-                requestMethod = "GET"
-                instanceFollowRedirects = true
-                connectTimeout = 15_000
-                readTimeout = 20_000
-                setRequestProperty("User-Agent", USER_AGENT)
-                setRequestProperty("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
-                setRequestProperty("Accept-Language", "en-US,en;q=0.9")
-                val cookieStr = buildCookieHeader(context)
-                if (cookieStr.isNotBlank()) setRequestProperty("Cookie", cookieStr)
-            }
-            val code = conn.responseCode
-            captureResponseCookies(conn)
-            val html = (if (code in 200..299) conn.inputStream else conn.errorStream)
-                ?.bufferedReader()?.use { it.readText() }.orEmpty()
-            if (code !in 200..299) return false to "Gemini returned HTTP $code"
 
-            accessToken = snlmRegex.find(html)?.groupValues?.getOrNull(1).orEmpty()
-            buildLabel = blRegex.find(html)?.groupValues?.getOrNull(1).orEmpty()
-            sessionId = sidRegex.find(html)?.groupValues?.getOrNull(1).orEmpty()
-            initializedForKey = key
-            true to if (accessToken.isNotBlank()) "Signed-in Gemini ready" else "Guest Gemini ready"
-        } catch (e: Exception) {
-            false to (e.message ?: "Failed to reach gemini.google.com")
-        } finally {
-            conn?.disconnect()
+        val d = activity.resources.displayMetrics.density
+        val ua = getDeviceUserAgent(activity)
+        val wv = WebView(activity).apply {
+            // Normal mobile viewport translated offscreen so gemini.google.com renders its full DOM cleanly
+            layoutParams = FrameLayout.LayoutParams((360 * d).toInt(), (640 * d).toInt())
+            translationX = -20000f
+            alpha = 0f
+            isFocusable = false
+            isFocusableInTouchMode = false
+            isClickable = false
+            settings.javaScriptEnabled = true
+            settings.domStorageEnabled = true
+            settings.databaseEnabled = true
+            settings.userAgentString = ua
+            val cm = CookieManager.getInstance()
+            cm.setAcceptCookie(true)
+            cm.setAcceptThirdPartyCookies(this, true)
+            addJavascriptInterface(BridgeObject(), "XcluiceStudioBridge")
+            webViewClient = object : WebViewClient() {
+                override fun onPageFinished(view: WebView?, url: String?) {
+                    val u = url.orEmpty()
+                    if (u.contains("accounts.google.com")) {
+                        hiddenPageReady = false
+                        val errCb = activeOnError
+                        if (activeInFlight.compareAndSet(true, false)) {
+                            pendingRun = null
+                            mainHandler.post {
+                                errCb?.invoke("Google session expired — tap 'connect' at top right to sign in again.")
+                            }
+                        }
+                        return
+                    }
+                    if (u.contains("gemini.google.com")) {
+                        hiddenPageReady = true
+                        val run = pendingRun
+                        if (run != null) {
+                            pendingRun = null
+                            mainHandler.postDelayed(run, 600L)
+                        }
+                    }
+                }
+            }
+            loadUrl(GEMINI_APP_URL)
+        }
+
+        val contentRoot = activity.window?.decorView?.findViewById<ViewGroup>(android.R.id.content)
+        contentRoot?.addView(wv)
+        hiddenWebViewRef = WeakReference(wv)
+        hiddenHostRef = WeakReference(activity)
+        hiddenPageReady = false
+        return wv
+    }
+
+    private class BridgeObject {
+        @JavascriptInterface
+        fun onChunk(text: String) {
+            if (!activeInFlight.get()) return
+            val cb = activeOnStream ?: return
+            mainHandler.post { cb(text) }
+        }
+
+        @JavascriptInterface
+        fun onDone(text: String) {
+            if (!activeInFlight.compareAndSet(true, false)) return
+            val cb = activeOnComplete ?: return
+            mainHandler.post { cb(text, StudioGeminiMeta()) }
+        }
+
+        @JavascriptInterface
+        fun onError(msg: String) {
+            if (!activeInFlight.compareAndSet(true, false)) return
+            val cb = activeOnError ?: return
+            mainHandler.post { cb(msg) }
         }
     }
 
     fun streamPrompt(
-        context: Context,
+        activity: Activity,
         prompt: String,
         meta: StudioGeminiMeta,
         onStreamText: (String) -> Unit,
         onComplete: (String, StudioGeminiMeta) -> Unit,
         onError: (String) -> Unit
     ) {
-        val appCtx = context.applicationContext
+        val apiKey = getApiKey(activity)
+        if (apiKey.isNotBlank()) {
+            callOfficialGeminiApi(apiKey, prompt, onStreamText, onComplete, onError)
+            return
+        }
+
+        mainHandler.post {
+            activeOnStream = onStreamText
+            activeOnComplete = onComplete
+            activeOnError = onError
+            activeInFlight.set(true)
+
+            val wv = ensureHiddenWebView(activity)
+            val dispatch = {
+                if (activeInFlight.get()) {
+                    injectPromptIntoGeminiWebView(wv, prompt)
+                }
+            }
+            if (hiddenPageReady && (wv.url ?: "").contains("gemini.google.com")) {
+                dispatch()
+            } else {
+                pendingRun = dispatch
+                if (!(wv.url ?: "").contains("gemini.google.com")) {
+                    wv.loadUrl(GEMINI_APP_URL)
+                }
+                // Safety timeout if page never finishes loading
+                mainHandler.postDelayed({
+                    if (pendingRun != null && activeInFlight.compareAndSet(true, false)) {
+                        pendingRun = null
+                        onError("Gemini took too long to initialize. Tap 'connect' to sign in again or add a free API key in ⚙.")
+                    }
+                }, 18_000L)
+            }
+        }
+    }
+
+    private fun injectPromptIntoGeminiWebView(wv: WebView, prompt: String) {
+        val quoted = JSONObject.quote(prompt)
+        val js = """
+            (function() {
+              try {
+                if (window.__xcluiceTimer) { clearInterval(window.__xcluiceTimer); window.__xcluiceTimer = null; }
+                if (location.href.indexOf('accounts.google.com') !== -1) {
+                  XcluiceStudioBridge.onError('Google session expired — tap connect to sign in again.');
+                  return;
+                }
+                var promptText = $quoted;
+
+                function findEditor() {
+                  return document.querySelector('div.ql-editor[contenteditable="true"]')
+                    || document.querySelector('rich-textarea [contenteditable="true"]')
+                    || document.querySelector('[contenteditable="true"][role="textbox"]')
+                    || document.querySelector('textarea');
+                }
+
+                function findResponses() {
+                  var list = document.querySelectorAll('model-response');
+                  if (list.length > 0) return list;
+                  list = document.querySelectorAll('message-content');
+                  if (list.length > 0) return list;
+                  return document.querySelectorAll('.model-response-text');
+                }
+
+                function extractMarkdown(el) {
+                  if (!el) return '';
+                  var clone = el.cloneNode(true);
+                  var blocks = clone.querySelectorAll('code-block, pre');
+                  for (var i = 0; i < blocks.length; i++) {
+                    var b = blocks[i];
+                    if (b.tagName === 'PRE' && b.closest('code-block')) continue;
+                    var codeEl = b.querySelector('code') || b.querySelector('pre') || b;
+                    var rawCode = (codeEl.innerText || codeEl.textContent || '').trim();
+                    if (rawCode.length > 0) {
+                      var marker = document.createTextNode('\n```kotlin\n' + rawCode + '\n```\n');
+                      b.parentNode.replaceChild(marker, b);
+                    }
+                  }
+                  return (clone.innerText || clone.textContent || '').trim();
+                }
+
+                function isGenerating() {
+                  return !!(
+                    document.querySelector('button[aria-label*="Stop"]')
+                    || document.querySelector('button.stop-button')
+                    || document.querySelector('mat-icon[fonticon="stop"]')
+                    || document.querySelector('.stop-icon')
+                  );
+                }
+
+                var waitTries = 0;
+                function startWhenReady() {
+                  var editor = findEditor();
+                  if (!editor) {
+                    waitTries++;
+                    if (waitTries > 25) {
+                      XcluiceStudioBridge.onError('Could not find Gemini input box. Tap connect to refresh your Google login.');
+                      return;
+                    }
+                    setTimeout(startWhenReady, 400);
+                    return;
+                  }
+
+                  var prevCount = findResponses().length;
+                  editor.focus();
+                  if (editor.tagName === 'TEXTAREA') {
+                    editor.value = promptText;
+                    editor.dispatchEvent(new Event('input', { bubbles: true }));
+                  } else {
+                    try {
+                      document.execCommand('selectAll', false, null);
+                      document.execCommand('insertText', false, promptText);
+                    } catch (e) {}
+                    if (!editor.innerText || editor.innerText.trim().length < 2) {
+                      editor.textContent = promptText;
+                      editor.dispatchEvent(new InputEvent('input', { bubbles: true, data: promptText, inputType: 'insertText' }));
+                    }
+                  }
+
+                  setTimeout(function() {
+                    var sendBtn = document.querySelector('button.send-button')
+                      || document.querySelector('button[aria-label*="Send"]')
+                      || document.querySelector('button[data-test-id="send-button"]');
+                    if (sendBtn && !sendBtn.disabled) {
+                      sendBtn.click();
+                    } else {
+                      editor.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
+                    }
+
+                    var lastText = '';
+                    var stableTicks = 0;
+                    var totalTicks = 0;
+                    window.__xcluiceTimer = setInterval(function() {
+                      totalTicks++;
+                      var resps = findResponses();
+                      if (resps.length > prevCount) {
+                        var latest = resps[resps.length - 1];
+                        var txt = extractMarkdown(latest);
+                        if (txt.length > 0 && txt !== lastText) {
+                          lastText = txt;
+                          stableTicks = 0;
+                          XcluiceStudioBridge.onChunk(txt);
+                        } else if (txt.length > 0 && !isGenerating()) {
+                          stableTicks++;
+                          if (stableTicks >= 3) {
+                            clearInterval(window.__xcluiceTimer);
+                            window.__xcluiceTimer = null;
+                            XcluiceStudioBridge.onDone(lastText);
+                          }
+                        }
+                      }
+                      if (totalTicks > 240) {
+                        clearInterval(window.__xcluiceTimer);
+                        window.__xcluiceTimer = null;
+                        if (lastText.length > 0) XcluiceStudioBridge.onDone(lastText);
+                        else XcluiceStudioBridge.onError('Gemini timed out. Try again or add a free Gemini API key in ⚙.');
+                      } else if (totalTicks > 75 && lastText.length === 0 && !isGenerating()) {
+                        clearInterval(window.__xcluiceTimer);
+                        window.__xcluiceTimer = null;
+                        XcluiceStudioBridge.onError('No response from Gemini. Tap connect at top right to refresh your Google sign-in.');
+                      }
+                    }, 400);
+                  }, 250);
+                }
+                startWhenReady();
+              } catch (err) {
+                XcluiceStudioBridge.onError('Studio bridge error: ' + err.message);
+              }
+            })();
+        """.trimIndent()
+        wv.evaluateJavascript(js, null)
+    }
+
+    private fun callOfficialGeminiApi(
+        apiKey: String,
+        prompt: String,
+        onStreamText: (String) -> Unit,
+        onComplete: (String, StudioGeminiMeta) -> Unit,
+        onError: (String) -> Unit
+    ) {
         executor.execute {
-            val (ok, statusMsg) = initSessionBlocking(appCtx, force = false)
-            if (!ok) {
-                mainHandler.post { onError(statusMsg) }
-                return@execute
-            }
-
-            val uuidVal = UUID.randomUUID().toString().uppercase()
-            val chosen = models.firstOrNull { it.id == getSelectedModel(appCtx) } ?: models.first()
-            val isGuest = accessToken.isBlank()
-            val useModelHeader = !isGuest && chosen.modelHash != null && chosen.modelNumber != null
-
-            val innerList = JSONArray()
-            for (i in 0 until 81) innerList.put(JSONObject.NULL)
-
-            val messageContent = JSONArray().apply {
-                put(prompt)
-                put(0)
-                put(JSONObject.NULL)
-                put(JSONObject.NULL)
-                put(JSONObject.NULL)
-                put(JSONObject.NULL)
-                put(0)
-            }
-            val metadataArr = JSONArray().apply {
-                put(meta.cid)
-                put(meta.rid)
-                put(meta.rcid)
-                put(JSONObject.NULL)
-                put(JSONObject.NULL)
-                put(JSONObject.NULL)
-                put(JSONObject.NULL)
-                put(JSONObject.NULL)
-                put(JSONObject.NULL)
-                put(meta.contextToken)
-            }
-
-            innerList.put(0, messageContent)
-            innerList.put(1, JSONArray().put("en"))
-            innerList.put(2, metadataArr)
-            innerList.put(6, JSONArray().put(1))
-            innerList.put(7, 1)
-            innerList.put(10, 1)
-            innerList.put(11, 0)
-            innerList.put(17, JSONArray().put(JSONArray().put(0)))
-            innerList.put(18, 0)
-            innerList.put(27, 1)
-            innerList.put(30, JSONArray().put(4))
-            innerList.put(41, JSONArray().put(1))
-            innerList.put(53, 0)
-            innerList.put(59, uuidVal)
-            innerList.put(61, JSONArray())
-            innerList.put(68, 1)
-            innerList.put(79, if (useModelHeader) chosen.modelNumber!! else 1)
-            innerList.put(80, 1)
-
-            val outerReq = JSONArray().apply {
-                put(JSONObject.NULL)
-                put(innerList.toString())
-            }
-
-            reqCounter += 100000
-            val query = StringBuilder("hl=en&_reqid=$reqCounter&rt=c")
-            if (buildLabel.isNotBlank()) query.append("&bl=").append(URLEncoder.encode(buildLabel, "UTF-8"))
-            if (sessionId.isNotBlank()) query.append("&f.sid=").append(URLEncoder.encode(sessionId, "UTF-8"))
-
-            val formBody = buildString {
-                append("at=").append(URLEncoder.encode(accessToken, "UTF-8"))
-                append("&f.req=").append(URLEncoder.encode(outerReq.toString(), "UTF-8"))
-            }
-
             var conn: HttpURLConnection? = null
             try {
-                conn = (URL("$GENERATE_URL?$query").openConnection() as HttpURLConnection).apply {
+                val contents = JSONArray()
+                for ((role, msg) in apiHistory) {
+                    contents.put(JSONObject().apply {
+                        put("role", role)
+                        put("parts", JSONArray().put(JSONObject().put("text", msg)))
+                    })
+                }
+                contents.put(JSONObject().apply {
+                    put("role", "user")
+                    put("parts", JSONArray().put(JSONObject().put("text", prompt)))
+                })
+                val body = JSONObject().put("contents", contents).toString()
+
+                val endpoint =
+                    "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=$apiKey"
+                conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
                     requestMethod = "POST"
                     doOutput = true
                     connectTimeout = 20_000
-                    readTimeout = 120_000
-                    setRequestProperty("User-Agent", USER_AGENT)
-                    setRequestProperty("Content-Type", "application/x-www-form-urlencoded;charset=utf-8")
-                    setRequestProperty("Origin", "https://gemini.google.com")
-                    setRequestProperty("Referer", "https://gemini.google.com/")
-                    setRequestProperty("X-Same-Domain", "1")
-                    setRequestProperty("x-goog-ext-525005358-jspb", "[\"$uuidVal\",1]")
-                    if (useModelHeader) {
-                        val mHeader =
-                            "[1,null,null,null,\"${chosen.modelHash}\",null,null,0,[4,5,6,8],null,null,1,null,null,${chosen.modelNumber},1,\"$sessionId\"]"
-                        setRequestProperty("x-goog-ext-525001261-jspb", mHeader)
-                        setRequestProperty("x-goog-ext-73010989-jspb", "[0]")
-                        setRequestProperty("x-goog-ext-73010990-jspb", "[0,0,0]")
-                    }
-                    val cookieStr = buildCookieHeader(appCtx)
-                    if (cookieStr.isNotBlank()) setRequestProperty("Cookie", cookieStr)
+                    readTimeout = 90_000
+                    setRequestProperty("Content-Type", "application/json; charset=utf-8")
                 }
-
                 OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use {
-                    it.write(formBody)
+                    it.write(body)
                     it.flush()
                 }
-
                 val code = conn.responseCode
-                captureResponseCookies(conn)
+                val raw = (if (code in 200..299) conn.inputStream else conn.errorStream)
+                    ?.bufferedReader()?.use { it.readText() }.orEmpty()
                 if (code !in 200..299) {
-                    val msg = if (isGuest || code == 401 || code == 403) {
-                        "Google Gemini session needed (HTTP $code). Tap 'Sign in with Google Gemini' above."
-                    } else {
-                        "Gemini returned HTTP $code. Try switching model or signing in again."
+                    val errMsg = try {
+                        JSONObject(raw).optJSONObject("error")?.optString("message")
+                    } catch (_: Exception) {
+                        null
                     }
-                    mainHandler.post { onError(msg) }
+                    mainHandler.post { onError(errMsg ?: "Gemini API returned HTTP $code") }
                     return@execute
                 }
-
-                var cid = meta.cid
-                var rid = meta.rid
-                var rcid = meta.rcid
-                var ctxTok = meta.contextToken
-                var latestText = ""
-
-                BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { reader ->
-                    var line: String?
-                    while (true) {
-                        line = reader.readLine() ?: break
-                        val trimmed = line.trim()
-                        if (trimmed.isEmpty() || trimmed == ")]}'" || trimmed.all { it.isDigit() }) continue
-                        if (!trimmed.startsWith("[")) continue
-                        try {
-                            val envelope = JSONArray(trimmed)
-                            for (i in 0 until envelope.length()) {
-                                val part = envelope.optJSONArray(i) ?: continue
-                                val errCode = part.optJSONArray(5)?.optJSONArray(2)?.optJSONArray(0)?.optInt(1, 0) ?: 0
-                                if (errCode != 0 && latestText.isBlank()) {
-                                    val msg = when (errCode) {
-                                        1037 -> "Usage limit reached for this model. Switch to Auto or Flash."
-                                        1060 -> "Rate-limited by Google. Try again in a moment."
-                                        else -> "Gemini returned error $errCode. Try tapping Reconnect."
-                                    }
-                                    mainHandler.post { onError(msg) }
-                                    return@execute
-                                }
-                                val innerJsonStr = part.optString(2, "")
-                                if (innerJsonStr.isBlank() || innerJsonStr == "null") continue
-                                val partJson = JSONArray(innerJsonStr)
-                                val mData = partJson.optJSONArray(1)
-                                if (mData != null) {
-                                    val newCid = mData.optString(0, "")
-                                    val newRid = mData.optString(1, "")
-                                    if (newCid.isNotBlank()) cid = newCid
-                                    if (newRid.isNotBlank()) rid = newRid
-                                }
-                                val maybeCtx = partJson.optString(25, "")
-                                if (maybeCtx.isNotBlank() && maybeCtx != "null") ctxTok = maybeCtx
-
-                                val candidates = partJson.optJSONArray(4)
-                                if (candidates != null && candidates.length() > 0) {
-                                    val cand = candidates.optJSONArray(0) ?: continue
-                                    val newRcid = cand.optString(0, "")
-                                    if (newRcid.isNotBlank()) rcid = newRcid
-                                    var text = cand.optJSONArray(1)?.optString(0, "").orEmpty()
-                                    if (text.startsWith("http://googleusercontent.com/card_content/") ||
-                                        text.startsWith("https://googleusercontent.com/card_content/")
-                                    ) {
-                                        val alt = cand.optJSONArray(22)?.optString(0, "").orEmpty()
-                                        if (alt.isNotBlank()) text = alt
-                                    }
-                                    text = artifactsRegex.replace(text, "").trim()
-                                    if (text.isNotBlank()) {
-                                        latestText = text
-                                        val snap = text
-                                        mainHandler.post { onStreamText(snap) }
-                                    }
-                                }
-                            }
-                        } catch (_: Exception) {
-                        }
+                val json = JSONObject(raw)
+                val parts = json.optJSONArray("candidates")
+                    ?.optJSONObject(0)
+                    ?.optJSONObject("content")
+                    ?.optJSONArray("parts")
+                val sb = StringBuilder()
+                if (parts != null) {
+                    for (i in 0 until parts.length()) {
+                        sb.append(parts.optJSONObject(i)?.optString("text", "").orEmpty())
                     }
                 }
-
-                if (latestText.isNotBlank()) {
-                    val newMeta = StudioGeminiMeta(cid, rid, rcid, ctxTok)
-                    mainHandler.post { onComplete(latestText, newMeta) }
-                } else {
-                    mainHandler.post { onError("Gemini returned an empty response. Tap 'Sign in with Google Gemini' to refresh your session.") }
+                val reply = sb.toString().trim()
+                if (reply.isBlank()) {
+                    mainHandler.post { onError("Gemini API returned an empty response.") }
+                    return@execute
+                }
+                apiHistory.add("user" to prompt)
+                apiHistory.add("model" to reply)
+                mainHandler.post {
+                    onStreamText(reply)
+                    onComplete(reply, StudioGeminiMeta())
                 }
             } catch (e: Exception) {
-                mainHandler.post { onError(e.message ?: "Network error talking to Google Gemini") }
+                mainHandler.post { onError(e.message ?: "Network error reaching Gemini API") }
             } finally {
                 conn?.disconnect()
             }

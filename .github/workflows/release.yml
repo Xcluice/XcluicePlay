@@ -19,8 +19,7 @@ jobs:
       - name: Sync Real App Icons & Live Release Snapshot
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          python3 scripts/sync_real_icons.py
+        run: |\n          python3 scripts/sync_real_icons.py
           python3 scripts/sync_real_catalog.py
           python3 scripts/patch_store_ui.py
 
@@ -55,10 +54,10 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.5.0' }}
-          name: Xcluice Play ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.5.0' }}
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.5.1' }}
+          name: Xcluice Play ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.5.1' }}
           body: |
-            - New Me → Studio tab: sign in with Google Gemini once and build real Android APKs inside our native UI with streaming codegen, cloud Gradle compilation, in-app Install & Test, and 1-tap Publish to Xcluice Play
-            - Clean branded Share links (https://xcluice.vercel.app/app/<id>) with OpenGraph preview and direct download page instead of raw Supabase URLs
-            - Instant cached Me apps via direct Supabase Mumbai read + automatic GitHub release tracking for GitHub .apk links
+            - Redesigned Me → Studio with a clean Claude Code-style terminal & tool-call UI
+            - Fixed Gemini HTTP 400 errors by replacing fragile raw RPC requests with a hidden background Gemini WebView engine (+ optional Gemini API key support)
+            - Fixed Google login alert showing Pixel 4 by using your device's real Android User-Agent
           files: XcluicePlay-release.apk

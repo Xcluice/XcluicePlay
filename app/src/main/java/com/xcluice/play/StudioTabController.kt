@@ -1,6 +1,10 @@
 package com.xcluice.play
 
 import android.app.Activity
+import android.app.Dialog
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -10,9 +14,11 @@ import android.text.Editable
 import android.text.TextWatcher
 import android.view.Gravity
 import android.view.ViewGroup
+import android.view.Window
 import android.widget.EditText
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 
@@ -26,7 +32,7 @@ object StudioTabController {
 
     private var appName = "My Studio App"
     private var appCategory = "Tools"
-    private var accentColor = "#01875F"
+    private var accentColor = "#D97757"
     private var promptDraft = ""
     private var geminiMeta = StudioGeminiMeta()
     private val messages = ArrayList<StudioChatMsg>()
@@ -42,12 +48,18 @@ object StudioTabController {
     private var isPublishing = false
 
     private val accentSwatches = listOf(
+        "#D97757" to "Coral",
         "#01875F" to "Emerald",
         "#0284C7" to "Ocean",
         "#4F46E5" to "Indigo",
         "#D97706" to "Amber",
-        "#DC2626" to "Crimson",
         "#18181B" to "Mono"
+    )
+
+    private val starterCommands = listOf(
+        "Pomodoro focus timer with session history",
+        "Scientific calculator with dark keypad",
+        "Daily habit tracker with streaks"
     )
 
     fun render(
@@ -60,380 +72,326 @@ object StudioTabController {
         val d = activity.resources.displayMetrics.density
         fun dp(v: Int) = (v * d).toInt()
 
-        val cCard = if (isDark) 0xFF1A1F26.toInt() else 0xFFF4F6F8.toInt()
-        val cElevated = if (isDark) 0xFF232A33.toInt() else 0xFFE9EEF2.toInt()
-        val cBorder = if (isDark) 0xFF2D3642.toInt() else 0xFFDCE3EA.toInt()
-        val cText = if (isDark) 0xFFF3F4F6.toInt() else 0xFF111827.toInt()
-        val cSub = if (isDark) 0xFF9CA3AF.toInt() else 0xFF5F6368.toInt()
-        val cGreen = 0xFF01875F.toInt()
+        // Authentic Claude Code warm-obsidian / parchment terminal palette
+        val cCanvas = if (isDark) 0xFF111110.toInt() else 0xFFF7F6F2.toInt()
+        val cSurface = if (isDark) 0xFF1A1A18.toInt() else 0xFFFFFFFF.toInt()
+        val cUserRow = if (isDark) 0xFF1D1C19.toInt() else 0xFFEFECE6.toInt()
+        val cCodeBg = 0xFF0C0C0B.toInt()
+        val cBorder = if (isDark) 0xFF2B2B28.toInt() else 0xFFDDDAD0.toInt()
+        val cText = if (isDark) 0xFFECEAE4.toInt() else 0xFF1C1B18.toInt()
+        val cMuted = if (isDark) 0xFF8C8980.toInt() else 0xFF6B6860.toInt()
+        val cCoral = if (isDark) 0xFFD97757.toInt() else 0xFFC56141.toInt()
+        val cGreen = if (isDark) 0xFF10B981.toInt() else 0xFF059669.toInt()
+        val cRed = 0xFFEF4444.toInt()
 
-        fun rounded(fill: Int, radiusDp: Int, stroke: Int? = null): GradientDrawable {
+        fun box(fill: Int, radiusDp: Int, stroke: Int? = null, strokeDp: Int = 1): GradientDrawable {
             return GradientDrawable().apply {
                 setColor(fill)
                 cornerRadius = dp(radiusDp).toFloat()
-                if (stroke != null) setStroke(dp(1), stroke)
+                if (stroke != null) setStroke(dp(strokeDp), stroke)
             }
         }
 
-        // 1. Studio Hero & Google Gemini Connection Card
         val signedIn = StudioGeminiClient.isSignedIn(activity)
-        val hero = LinearLayout(activity).apply {
+        val pkg = StudioCloudBuilder.slugPackage(appName)
+        val slug = pkg.substringAfterLast('.')
+
+        // Main Claude Code terminal frame
+        val frame = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
-            background = GradientDrawable(
-                GradientDrawable.Orientation.TL_BR,
-                intArrayOf(0xFF0F172A.toInt(), 0xFF1E3A5F.toInt(), 0xFF01875F.toInt())
-            ).apply { cornerRadius = dp(18).toFloat() }
-            setPadding(dp(16), dp(16), dp(16), dp(16))
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                bottomMargin = dp(12)
+            background = box(cCanvas, 16, cBorder)
+            setPadding(dp(12), dp(12), dp(12), dp(14))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                bottomMargin = dp(20)
             }
         }
-        hero.addView(TextView(activity).apply {
-            text = "XCLUICE STUDIO · AI APP BUILDER"
-            setTextColor(0xFFA7F3D0.toInt())
-            textSize = 11f
-            typeface = Typeface.DEFAULT_BOLD
-            letterSpacing = 0.08f
-        })
-        hero.addView(TextView(activity).apply {
-            text = if (signedIn) "Google Gemini Connected" else "Build Android Apps with Gemini"
-            setTextColor(Color.WHITE)
-            textSize = 18.5f
-            typeface = Typeface.DEFAULT_BOLD
-            setPadding(0, dp(4), 0, dp(4))
-        })
-        hero.addView(TextView(activity).apply {
-            text = if (signedIn)
-                "Describe an app below — Gemini writes native Kotlin and our cloud compiles a signed APK."
-            else
-                "Sign in with Google once to power Studio natively with your Gemini account (no raw web UI)."
-            setTextColor(0xFFE5E7EB.toInt())
-            textSize = 12.5f
-        })
 
-        val authRow = LinearLayout(activity).apply {
+        // 1. Slim Claude Code Header Bar
+        val topBar = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, dp(12), 0, 0)
+            setPadding(dp(2), dp(2), dp(2), dp(10))
         }
-        val signInBtn = TextView(activity).apply {
-            text = if (signedIn) "Reconnect Google" else "Sign in with Google Gemini"
-            setTextColor(0xFF0F172A.toInt())
-            textSize = 12.5f
-            typeface = Typeface.DEFAULT_BOLD
-            background = rounded(Color.WHITE, 18)
-            setPadding(dp(14), dp(8), dp(14), dp(8))
+        val titleStack = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        titleStack.addView(TextView(activity).apply {
+            text = "✳ studio"
+            setTextColor(cCoral)
+            textSize = 14.5f
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+        })
+        titleStack.addView(TextView(activity).apply {
+            text = "  ~/$slug"
+            setTextColor(cMuted)
+            textSize = 12f
+            typeface = Typeface.MONOSPACE
+            setSingleLine(true)
+        })
+        topBar.addView(titleStack)
+
+        val connectPill = TextView(activity).apply {
+            text = if (signedIn) "● connected" else "○ connect"
+            setTextColor(if (signedIn) cGreen else cCoral)
+            textSize = 11.5f
+            typeface = Typeface.MONOSPACE
+            background = box(cSurface, 12, if (signedIn) cBorder else cCoral)
+            setPadding(dp(10), dp(5), dp(10), dp(5))
             setOnClickListener {
                 StudioGeminiClient.showGoogleSignInDialog(activity, isDark) {
-                    Toast.makeText(activity, "Google Gemini connected!", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(activity, "Google Gemini connected", Toast.LENGTH_SHORT).show()
                     onRefreshUi()
                 }
             }
         }
-        authRow.addView(signInBtn)
+        topBar.addView(connectPill)
 
-        if (messages.isNotEmpty() || latestCode != null) {
-            val resetBtn = TextView(activity).apply {
-                text = "New App"
-                setTextColor(Color.WHITE)
-                textSize = 12f
-                typeface = Typeface.DEFAULT_BOLD
-                background = rounded(0x33FFFFFF, 18)
-                setPadding(dp(12), dp(8), dp(12), dp(8))
-                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                    marginStart = dp(8)
-                }
-                setOnClickListener {
-                    messages.clear()
-                    geminiMeta = StudioGeminiMeta()
-                    latestCode = null
-                    buildResult = null
-                    activeBuildId = null
-                    buildStatusText = ""
-                    isBuilding = false
-                    showCodePreview = false
-                    onRefreshUi()
-                }
+        val gearBtn = TextView(activity).apply {
+            text = "⚙"
+            setTextColor(cMuted)
+            textSize = 15f
+            background = box(cSurface, 10, cBorder)
+            setPadding(dp(9), dp(4), dp(9), dp(4))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                marginStart = dp(6)
             }
-            authRow.addView(resetBtn)
-        }
-        hero.addView(authRow)
-
-        // Model selector chips (Auto / Flash / Pro)
-        val modelRow = LinearLayout(activity).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(0, dp(10), 0, 0)
-        }
-        val currentModel = StudioGeminiClient.getSelectedModel(activity)
-        StudioGeminiClient.models.forEach { m ->
-            val sel = m.id == currentModel
-            modelRow.addView(TextView(activity).apply {
-                text = m.label
-                textSize = 11.5f
-                typeface = Typeface.DEFAULT_BOLD
-                setTextColor(if (sel) 0xFF0F172A.toInt() else Color.WHITE)
-                background = rounded(if (sel) 0xFFA7F3D0.toInt() else 0x26FFFFFF, 14)
-                setPadding(dp(12), dp(5), dp(12), dp(5))
-                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                    marginEnd = dp(6)
-                }
-                setOnClickListener {
-                    StudioGeminiClient.setSelectedModel(activity, m.id)
-                    onRefreshUi()
-                }
-            })
-        }
-        hero.addView(modelRow)
-        container.addView(hero)
-
-        // 2. App Identity Card (App Name + Accent Color Swatches)
-        val metaCard = LinearLayout(activity).apply {
-            orientation = LinearLayout.VERTICAL
-            background = rounded(cCard, 16, cBorder)
-            setPadding(dp(14), dp(12), dp(14), dp(12))
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                bottomMargin = dp(12)
+            setOnClickListener {
+                showSettingsDialog(activity, isDark, onRefreshUi)
             }
         }
-        metaCard.addView(TextView(activity).apply {
-            text = "App Name & Icon Accent"
-            setTextColor(cSub)
-            textSize = 11.5f
-            typeface = Typeface.DEFAULT_BOLD
-        })
-        val nameEt = EditText(activity).apply {
-            setText(appName)
-            hint = "App Name (e.g. Focus Timer)"
-            setTextColor(cText)
-            setHintTextColor(cSub)
-            textSize = 14.5f
-            setSingleLine(true)
-            background = rounded(cElevated, 10)
-            setPadding(dp(12), dp(9), dp(12), dp(9))
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                topMargin = dp(6)
-                bottomMargin = dp(10)
-            }
-            addTextChangedListener(object : TextWatcher {
-                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
-                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
-                    appName = s?.toString() ?: ""
-                }
-                override fun afterTextChanged(s: Editable?) {}
-            })
-        }
-        metaCard.addView(nameEt)
+        topBar.addView(gearBtn)
+        frame.addView(topBar)
 
-        val swatchScroll = HorizontalScrollView(activity).apply { isHorizontalScrollBarEnabled = false }
-        val swatchRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
-        accentSwatches.forEach { (hex, label) ->
-            val sel = hex.equals(accentColor, ignoreCase = true)
-            swatchRow.addView(TextView(activity).apply {
-                text = if (sel) "✓ $label" else label
-                textSize = 11.5f
-                typeface = Typeface.DEFAULT_BOLD
-                setTextColor(Color.WHITE)
-                background = rounded(Color.parseColor(hex), 14, if (sel) Color.WHITE else null)
-                setPadding(dp(11), dp(5), dp(11), dp(5))
-                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                    marginEnd = dp(6)
-                }
-                setOnClickListener {
-                    accentColor = hex
-                    onRefreshUi()
-                }
-            })
-        }
-        swatchScroll.addView(swatchRow)
-        metaCard.addView(swatchScroll)
-        container.addView(metaCard)
-
-        // 3. Native Chat History Feed
+        // 2. Empty Welcome Box (classic Claude Code bordered welcome panel)
         if (messages.isEmpty()) {
-            val emptyHint = LinearLayout(activity).apply {
+            val welcomeBox = LinearLayout(activity).apply {
                 orientation = LinearLayout.VERTICAL
-                background = rounded(cCard, 16, cBorder)
-                setPadding(dp(14), dp(14), dp(14), dp(14))
-                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                background = box(cSurface, 12, cCoral, 1)
+                setPadding(dp(14), dp(12), dp(14), dp(12))
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply {
                     bottomMargin = dp(12)
                 }
             }
-            emptyHint.addView(TextView(activity).apply {
-                text = "Try a quick idea:"
+            welcomeBox.addView(TextView(activity).apply {
+                text = "✳ Welcome to Xcluice Studio"
                 setTextColor(cText)
-                textSize = 13f
-                typeface = Typeface.DEFAULT_BOLD
+                textSize = 14f
+                typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
             })
-            val starters = listOf(
-                "A dark-mode Pomodoro study timer with 25/5 min presets and vibration alert",
-                "A clean scientific calculator with history tape and emerald accent",
-                "A minimalist daily habit tracker that saves streaks offline"
-            )
-            starters.forEach { idea ->
-                emptyHint.addView(TextView(activity).apply {
-                    text = "• $idea"
-                    setTextColor(cSub)
+            welcomeBox.addView(TextView(activity).apply {
+                text = "  app: ${appName.ifBlank { "My Studio App" }} ($pkg)\n  engine: ${StudioGeminiClient.getEngineLabel(activity)}\n  target: pure-native Android 8.0+ APK"
+                setTextColor(cMuted)
+                textSize = 11.5f
+                typeface = Typeface.MONOSPACE
+                setLineSpacing(dp(3).toFloat(), 1f)
+                setPadding(0, dp(6), 0, 0)
+            })
+            frame.addView(welcomeBox)
+
+            // Quick starter command chips
+            starterCommands.forEach { cmd ->
+                frame.addView(TextView(activity).apply {
+                    text = "❯ $cmd"
+                    setTextColor(cText)
                     textSize = 12.5f
-                    background = rounded(cElevated, 10)
-                    setPadding(dp(10), dp(8), dp(10), dp(8))
-                    layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                        topMargin = dp(6)
+                    typeface = Typeface.MONOSPACE
+                    background = box(cSurface, 10, cBorder)
+                    setPadding(dp(12), dp(9), dp(12), dp(9))
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply {
+                        bottomMargin = dp(7)
                     }
                     setOnClickListener {
-                        promptDraft = idea
-                        onRefreshUi()
+                        promptDraft = cmd
+                        if (!StudioGeminiClient.isSignedIn(activity)) {
+                            StudioGeminiClient.showGoogleSignInDialog(activity, isDark) {
+                                sendPromptToGemini(activity, cmd, onRefreshUi)
+                            }
+                        } else {
+                            sendPromptToGemini(activity, cmd, onRefreshUi)
+                        }
                     }
                 })
             }
-            container.addView(emptyHint)
         } else {
-            messages.forEach { msg ->
-                val bubbleWrap = LinearLayout(activity).apply {
-                    orientation = LinearLayout.VERTICAL
-                    gravity = if (msg.isUser) Gravity.END else Gravity.START
-                    layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                        bottomMargin = dp(8)
+            // 3. Claude Code Transcript Stream
+            messages.forEachIndexed { idx, msg ->
+                if (msg.isUser) {
+                    val userWrap = LinearLayout(activity).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        background = box(cUserRow, 10, cBorder)
+                        setPadding(dp(10), dp(9), dp(12), dp(9))
+                        layoutParams = LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT
+                        ).apply {
+                            bottomMargin = dp(10)
+                        }
                     }
+                    userWrap.addView(TextView(activity).apply {
+                        text = "❯ "
+                        setTextColor(cCoral)
+                        textSize = 13.5f
+                        typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+                    })
+                    userWrap.addView(TextView(activity).apply {
+                        text = msg.text
+                        setTextColor(cText)
+                        textSize = 13.5f
+                        layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                    })
+                    frame.addView(userWrap)
+                } else {
+                    val isErr = msg.text.startsWith("✗") || msg.text.startsWith("⚠")
+                    val dotColor = if (isErr) cRed else cCoral
+                    val botRow = LinearLayout(activity).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        setPadding(dp(4), dp(2), dp(4), dp(10))
+                    }
+                    botRow.addView(TextView(activity).apply {
+                        text = "● "
+                        setTextColor(dotColor)
+                        textSize = 13f
+                        typeface = Typeface.MONOSPACE
+                    })
+                    val suffix = if (isGenerating && idx == messages.lastIndex) " ▍" else ""
+                    botRow.addView(TextView(activity).apply {
+                        text = msg.text + suffix
+                        setTextColor(if (isErr) cRed else cText)
+                        textSize = 13.5f
+                        setLineSpacing(dp(2).toFloat(), 1f)
+                        layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                    })
+                    frame.addView(botRow)
                 }
-                val bubble = TextView(activity).apply {
-                    text = msg.text
-                    setTextColor(if (msg.isUser) Color.WHITE else cText)
-                    textSize = 13.5f
-                    background = rounded(if (msg.isUser) cGreen else cCard, 14, if (msg.isUser) null else cBorder)
-                    setPadding(dp(13), dp(10), dp(13), dp(10))
-                }
-                bubbleWrap.addView(bubble)
-                container.addView(bubbleWrap)
             }
         }
 
-        // 4. Generated Code + Cloud Build / Install / Publish Card
+        // 4. Claude Code Tool-Use Card: Write(MainActivity.kt) + Bash(gradle assembleRelease)
         val code = latestCode
         if (!code.isNullOrBlank()) {
-            val buildCard = LinearLayout(activity).apply {
+            val lineCount = code.lines().size
+            val toolCard = LinearLayout(activity).apply {
                 orientation = LinearLayout.VERTICAL
-                background = rounded(cCard, 16, cGreen)
-                setPadding(dp(14), dp(12), dp(14), dp(12))
-                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                background = box(cSurface, 12, cBorder)
+                setPadding(dp(12), dp(10), dp(12), dp(12))
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    topMargin = dp(2)
                     bottomMargin = dp(12)
                 }
             }
-            val lineCount = code.lines().size
-            val pkg = StudioCloudBuilder.slugPackage(appName)
-            buildCard.addView(TextView(activity).apply {
-                text = "MainActivity.kt Ready · $lineCount lines"
-                setTextColor(cText)
-                textSize = 14f
-                typeface = Typeface.DEFAULT_BOLD
-            })
-            buildCard.addView(TextView(activity).apply {
-                text = "Package: $pkg"
-                setTextColor(cSub)
-                textSize = 11.5f
-                setPadding(0, dp(2), 0, dp(8))
-            })
 
-            // Toggle code preview
-            val toggleCodeBtn = TextView(activity).apply {
-                text = if (showCodePreview) "Hide Kotlin Code ▲" else "Preview Kotlin Code ▼"
-                setTextColor(cGreen)
-                textSize = 12f
-                typeface = Typeface.DEFAULT_BOLD
-                setPadding(0, dp(2), 0, dp(8))
+            // Write tool header
+            val writeHeader = LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
                 setOnClickListener {
                     showCodePreview = !showCodePreview
                     onRefreshUi()
                 }
             }
-            buildCard.addView(toggleCodeBtn)
+            writeHeader.addView(TextView(activity).apply {
+                text = "● Write(MainActivity.kt)"
+                setTextColor(cGreen)
+                textSize = 12.5f
+                typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            })
+            writeHeader.addView(TextView(activity).apply {
+                text = if (showCodePreview) "hide ▲" else "$lineCount lines ▼"
+                setTextColor(cMuted)
+                textSize = 11.5f
+                typeface = Typeface.MONOSPACE
+            })
+            toolCard.addView(writeHeader)
 
             if (showCodePreview) {
-                buildCard.addView(TextView(activity).apply {
-                    text = code.take(2200) + if (code.length > 2200) "\n… (${code.length - 2200} more chars)" else ""
-                    setTextColor(cSub)
+                val codeBox = LinearLayout(activity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    background = box(cCodeBg, 8, cBorder)
+                    setPadding(dp(10), dp(8), dp(10), dp(8))
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply {
+                        topMargin = dp(8)
+                    }
+                }
+                val copyTv = TextView(activity).apply {
+                    text = "Copy Kotlin"
+                    setTextColor(cCoral)
+                    textSize = 11f
+                    typeface = Typeface.MONOSPACE
+                    gravity = Gravity.END
+                    setOnClickListener {
+                        val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        cm.setPrimaryClip(ClipData.newPlainText("MainActivity.kt", code))
+                        Toast.makeText(activity, "Copied MainActivity.kt", Toast.LENGTH_SHORT).show()
+                    }
+                }
+                codeBox.addView(copyTv)
+                codeBox.addView(TextView(activity).apply {
+                    text = if (code.length > 5000) code.take(5000) + "\n// … ($lineCount lines)" else code
+                    setTextColor(0xFFD6D3CD.toInt())
                     textSize = 10.5f
                     typeface = Typeface.MONOSPACE
-                    background = rounded(cElevated, 10)
-                    setPadding(dp(10), dp(8), dp(10), dp(8))
-                    layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                        bottomMargin = dp(10)
-                    }
+                    setPadding(0, dp(4), 0, 0)
                 })
+                toolCard.addView(codeBox)
             }
 
+            // Build status (Bash tool style)
             if (buildStatusText.isNotBlank()) {
-                buildCard.addView(TextView(activity).apply {
-                    text = buildStatusText
-                    setTextColor(if (buildResult?.status == "failure") 0xFFEF4444.toInt() else cText)
-                    textSize = 12.5f
-                    setPadding(0, 0, 0, dp(8))
+                val fail = buildResult?.status == "failure" || buildStatusText.startsWith("⚠")
+                val ok = buildResult?.status == "success"
+                toolCard.addView(TextView(activity).apply {
+                    text = "● Bash(gradle assembleRelease)"
+                    setTextColor(if (fail) cRed else if (ok) cGreen else cCoral)
+                    textSize = 12f
+                    typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+                    setPadding(0, dp(10), 0, dp(2))
+                })
+                toolCard.addView(TextView(activity).apply {
+                    text = "  └ $buildStatusText"
+                    setTextColor(if (fail) cRed else cMuted)
+                    textSize = 11.5f
+                    typeface = Typeface.MONOSPACE
                 })
             }
 
-            // Build APK button
-            val buildBtn = TextView(activity).apply {
-                text = when {
-                    isBuilding -> "Compiling Signed APK on Cloud…"
-                    buildResult?.status == "success" -> "Rebuild Signed APK"
-                    else -> "Build Signed APK"
-                }
-                setTextColor(Color.WHITE)
-                textSize = 13.5f
-                typeface = Typeface.DEFAULT_BOLD
-                gravity = Gravity.CENTER
-                background = rounded(if (isBuilding) cSub else cGreen, 20)
-                setPadding(dp(14), dp(11), dp(14), dp(11))
-                isEnabled = !isBuilding
-                setOnClickListener {
-                    triggerCloudBuild(activity, pkg, code, onRefreshUi)
-                }
-            }
-            buildCard.addView(buildBtn)
-
-            // If build failed, offer 1-tap "Fix Build Error with Gemini"
-            val errLog = buildResult?.errorLog
-            if (buildResult?.status == "failure" && !errLog.isNullOrBlank()) {
-                val fixBtn = TextView(activity).apply {
-                    text = "Fix Compiler Error with Gemini"
-                    setTextColor(Color.WHITE)
-                    textSize = 13f
-                    typeface = Typeface.DEFAULT_BOLD
-                    gravity = Gravity.CENTER
-                    background = rounded(0xFFD97706.toInt(), 20)
-                    setPadding(dp(14), dp(10), dp(14), dp(10))
-                    layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                        topMargin = dp(8)
-                    }
-                    setOnClickListener {
-                        sendPromptToGemini(
-                            activity,
-                            "Fix this Kotlin/Gradle build error and return the complete corrected MainActivity.kt:\n$errLog",
-                            onRefreshUi
-                        )
-                    }
-                }
-                buildCard.addView(fixBtn)
-            }
-
-            // If build succeeded, show Install & Test + Publish to Xcluice Play!
+            // Build / Fix / Install / Publish controls
             val built = buildResult
-            if (built != null && built.status == "success" && !built.apkDownloadUrl.isNullOrBlank()) {
+            if (built?.status == "success" && !built.apkDownloadUrl.isNullOrBlank()) {
                 val actionRow = LinearLayout(activity).apply {
                     orientation = LinearLayout.HORIZONTAL
-                    layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                        topMargin = dp(8)
-                    }
+                    setPadding(0, dp(10), 0, 0)
                 }
                 val installBtn = TextView(activity).apply {
-                    text = if (isInstalling) "Installing…" else "Install & Test"
+                    text = if (isInstalling) "Installing…" else "Install APK"
                     setTextColor(Color.WHITE)
-                    textSize = 13f
-                    typeface = Typeface.DEFAULT_BOLD
+                    textSize = 12.5f
+                    typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
                     gravity = Gravity.CENTER
-                    background = rounded(0xFF0284C7.toInt(), 18)
+                    background = box(cCoral, 10)
                     setPadding(dp(12), dp(10), dp(12), dp(10))
                     layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                        marginEnd = dp(6)
+                        marginEnd = dp(8)
                     }
                     isEnabled = !isInstalling
                     setOnClickListener {
@@ -443,7 +401,7 @@ object StudioTabController {
                             context = activity,
                             buildId = built.buildId,
                             apkUrl = built.apkDownloadUrl,
-                            versionName = "v1.0.0",
+                            versionName = "1.0.0",
                             onStatus = { st ->
                                 buildStatusText = st
                                 onRefreshUi()
@@ -459,12 +417,12 @@ object StudioTabController {
                     }
                 }
                 val publishBtn = TextView(activity).apply {
-                    text = if (isPublishing) "Publishing…" else "Publish to Store"
-                    setTextColor(Color.WHITE)
-                    textSize = 13f
-                    typeface = Typeface.DEFAULT_BOLD
+                    text = if (isPublishing) "Publishing…" else "Publish"
+                    setTextColor(cText)
+                    textSize = 12.5f
+                    typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
                     gravity = Gravity.CENTER
-                    background = rounded(cGreen, 18)
+                    background = box(cCanvas, 10, cBorder)
                     setPadding(dp(12), dp(10), dp(12), dp(10))
                     layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
                     isEnabled = !isPublishing
@@ -503,31 +461,91 @@ object StudioTabController {
                 }
                 actionRow.addView(installBtn)
                 actionRow.addView(publishBtn)
-                buildCard.addView(actionRow)
+                toolCard.addView(actionRow)
+            } else {
+                val btnRow = LinearLayout(activity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    setPadding(0, dp(10), 0, 0)
+                }
+                val buildBtn = TextView(activity).apply {
+                    text = if (isBuilding) "Building APK…" else "▶ Build Signed APK"
+                    setTextColor(Color.WHITE)
+                    textSize = 12.5f
+                    typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+                    gravity = Gravity.CENTER
+                    background = box(if (isBuilding) cMuted else cCoral, 10)
+                    setPadding(dp(14), dp(10), dp(14), dp(10))
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                    isEnabled = !isBuilding && !isGenerating
+                    setOnClickListener {
+                        triggerCloudBuild(activity, pkg, code, onRefreshUi)
+                    }
+                }
+                btnRow.addView(buildBtn)
+
+                if (built?.status == "failure" && !built.errorLog.isNullOrBlank()) {
+                    val fixBtn = TextView(activity).apply {
+                        text = "Fix Error"
+                        setTextColor(cCoral)
+                        textSize = 12.5f
+                        typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+                        gravity = Gravity.CENTER
+                        background = box(cCanvas, 10, cCoral)
+                        setPadding(dp(12), dp(10), dp(12), dp(10))
+                        layoutParams = LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT
+                        ).apply {
+                            marginStart = dp(8)
+                        }
+                        isEnabled = !isGenerating
+                        setOnClickListener {
+                            sendPromptToGemini(
+                                activity,
+                                "Fix this Kotlin Gradle compiler error and return the complete fixed MainActivity.kt:\n${built.errorLog}",
+                                onRefreshUi
+                            )
+                        }
+                    }
+                    btnRow.addView(fixBtn)
+                }
+                toolCard.addView(btnRow)
             }
 
-            container.addView(buildCard)
+            frame.addView(toolCard)
         }
 
-        // 5. Native Prompt Input Card
-        val promptCard = LinearLayout(activity).apply {
-            orientation = LinearLayout.VERTICAL
-            background = rounded(cCard, 16, cBorder)
-            setPadding(dp(12), dp(12), dp(12), dp(12))
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                bottomMargin = dp(24)
+        // 5. Claude Code Bottom Command Input (`❯ ...` + inline `↑` send button)
+        val inputRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = box(cSurface, 12, cBorder)
+            setPadding(dp(12), dp(6), dp(8), dp(6))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(4)
             }
         }
+        inputRow.addView(TextView(activity).apply {
+            text = "❯"
+            setTextColor(cCoral)
+            textSize = 16f
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            setPadding(0, 0, dp(8), 0)
+        })
         val promptEt = EditText(activity).apply {
             setText(promptDraft)
-            hint = if (messages.isEmpty()) "Describe the Android app you want to build..." else "Ask Gemini to add features or refine UI..."
+            hint = if (messages.isEmpty()) "Describe an Android app to build…" else "Ask Studio to edit or add a feature…"
             setTextColor(cText)
-            setHintTextColor(cSub)
-            textSize = 14f
-            minLines = 2
-            maxLines = 5
-            background = rounded(cElevated, 12)
-            setPadding(dp(12), dp(10), dp(12), dp(10))
+            setHintTextColor(cMuted)
+            textSize = 13.5f
+            background = null
+            minLines = 1
+            maxLines = 4
+            setPadding(0, dp(6), dp(8), dp(6))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             addTextChangedListener(object : TextWatcher {
                 override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
                 override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
@@ -536,29 +554,29 @@ object StudioTabController {
                 override fun afterTextChanged(s: Editable?) {}
             })
         }
-        promptCard.addView(promptEt)
+        inputRow.addView(promptEt)
 
         val sendBtn = TextView(activity).apply {
-            text = if (isGenerating) "Gemini is writing Kotlin…" else if (messages.isEmpty()) "Generate App with Gemini" else "Update App with Gemini"
+            text = if (isGenerating) "…" else "↑"
             setTextColor(Color.WHITE)
-            textSize = 14f
+            textSize = 16f
             typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
-            background = rounded(if (isGenerating) cSub else cGreen, 20)
-            setPadding(dp(16), dp(12), dp(16), dp(12))
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                topMargin = dp(10)
-            }
+            background = box(if (isGenerating) cMuted else cCoral, 10)
+            layoutParams = LinearLayout.LayoutParams(dp(36), dp(36))
             isEnabled = !isGenerating
             setOnClickListener {
                 val txt = promptDraft.trim()
                 if (txt.isBlank()) {
-                    Toast.makeText(activity, "Describe what you want to build first", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(activity, "Type a prompt first", Toast.LENGTH_SHORT).show()
+                    return@setOnClickListener
+                }
+                if (txt.equals("/clear", ignoreCase = true)) {
+                    clearSession(activity, onRefreshUi)
                     return@setOnClickListener
                 }
                 if (!StudioGeminiClient.isSignedIn(activity)) {
                     StudioGeminiClient.showGoogleSignInDialog(activity, isDark) {
-                        Toast.makeText(activity, "Signed in! Generating your app…", Toast.LENGTH_SHORT).show()
                         sendPromptToGemini(activity, txt, onRefreshUi)
                     }
                     return@setOnClickListener
@@ -566,8 +584,194 @@ object StudioTabController {
                 sendPromptToGemini(activity, txt, onRefreshUi)
             }
         }
-        promptCard.addView(sendBtn)
-        container.addView(promptCard)
+        inputRow.addView(sendBtn)
+        frame.addView(inputRow)
+
+        // Subtle Claude Code status footer
+        frame.addView(TextView(activity).apply {
+            text = "${StudioGeminiClient.getEngineLabel(activity)} · ${appName.ifBlank { "My Studio App" }} · /clear or ⚙"
+            setTextColor(cMuted)
+            textSize = 10.5f
+            typeface = Typeface.MONOSPACE
+            setPadding(dp(4), dp(8), dp(4), 0)
+        })
+
+        container.addView(frame)
+    }
+
+    private fun clearSession(activity: Activity, onRefreshUi: () -> Unit) {
+        messages.clear()
+        geminiMeta = StudioGeminiMeta()
+        latestCode = null
+        buildResult = null
+        activeBuildId = null
+        buildStatusText = ""
+        isBuilding = false
+        showCodePreview = false
+        promptDraft = ""
+        StudioGeminiClient.resetSession(activity)
+        onRefreshUi()
+    }
+
+    private fun showSettingsDialog(activity: Activity, isDark: Boolean, onRefreshUi: () -> Unit) {
+        val dialog = Dialog(activity)
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
+        val d = activity.resources.displayMetrics.density
+        fun dp(v: Int) = (v * d).toInt()
+
+        val cBg = if (isDark) 0xFF141413.toInt() else 0xFFF7F6F2.toInt()
+        val cInput = if (isDark) 0xFF1F1F1D.toInt() else 0xFFFFFFFF.toInt()
+        val cBorder = if (isDark) 0xFF2D2D2A.toInt() else 0xFFDDDAD0.toInt()
+        val cText = if (isDark) 0xFFECEAE4.toInt() else 0xFF1C1B18.toInt()
+        val cMuted = if (isDark) 0xFF8C8980.toInt() else 0xFF6B6860.toInt()
+        val cCoral = 0xFFD97757.toInt()
+
+        fun box(fill: Int, radiusDp: Int, stroke: Int? = null): GradientDrawable =
+            GradientDrawable().apply {
+                setColor(fill)
+                cornerRadius = dp(radiusDp).toFloat()
+                if (stroke != null) setStroke(dp(1), stroke)
+            }
+
+        val scroll = ScrollView(activity)
+        val root = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            background = box(cBg, 16, cBorder)
+            setPadding(dp(18), dp(16), dp(18), dp(16))
+        }
+
+        root.addView(TextView(activity).apply {
+            text = "✳ Studio Configuration"
+            setTextColor(cText)
+            textSize = 15.5f
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            setPadding(0, 0, 0, dp(12))
+        })
+
+        // App Name
+        root.addView(TextView(activity).apply {
+            text = "App Name"
+            setTextColor(cMuted)
+            textSize = 11.5f
+            typeface = Typeface.MONOSPACE
+        })
+        val nameEt = EditText(activity).apply {
+            setText(appName)
+            hint = "My Studio App"
+            setTextColor(cText)
+            setHintTextColor(cMuted)
+            textSize = 14f
+            setSingleLine(true)
+            background = box(cInput, 10, cBorder)
+            setPadding(dp(12), dp(9), dp(12), dp(9))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = dp(4)
+                bottomMargin = dp(12)
+            }
+        }
+        root.addView(nameEt)
+
+        // Accent color swatches
+        root.addView(TextView(activity).apply {
+            text = "App Accent Color"
+            setTextColor(cMuted)
+            textSize = 11.5f
+            typeface = Typeface.MONOSPACE
+            setPadding(0, 0, 0, dp(6))
+        })
+        var chosenAccent = accentColor
+        val swatchScroll = HorizontalScrollView(activity).apply { isHorizontalScrollBarEnabled = false }
+        val swatchRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
+        fun rebuildSwatches() {
+            swatchRow.removeAllViews()
+            accentSwatches.forEach { (hex, label) ->
+                val sel = hex.equals(chosenAccent, ignoreCase = true)
+                swatchRow.addView(TextView(activity).apply {
+                    text = if (sel) "✓ $label" else label
+                    textSize = 11.5f
+                    typeface = Typeface.MONOSPACE
+                    setTextColor(Color.WHITE)
+                    background = box(Color.parseColor(hex), 12, if (sel) Color.WHITE else null)
+                    setPadding(dp(10), dp(6), dp(10), dp(6))
+                    layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                        marginEnd = dp(6)
+                    }
+                    setOnClickListener {
+                        chosenAccent = hex
+                        rebuildSwatches()
+                    }
+                })
+            }
+        }
+        rebuildSwatches()
+        swatchScroll.addView(swatchRow)
+        root.addView(swatchScroll)
+
+        // Optional Free Gemini API Key
+        root.addView(TextView(activity).apply {
+            text = "Optional Gemini API Key (aistudio.google.com)"
+            setTextColor(cMuted)
+            textSize = 11.5f
+            typeface = Typeface.MONOSPACE
+            setPadding(0, dp(14), 0, dp(4))
+        })
+        val keyEt = EditText(activity).apply {
+            setText(StudioGeminiClient.getApiKey(activity))
+            hint = "Leave blank to use Google Sign-In"
+            setTextColor(cText)
+            setHintTextColor(cMuted)
+            textSize = 13f
+            typeface = Typeface.MONOSPACE
+            setSingleLine(true)
+            background = box(cInput, 10, cBorder)
+            setPadding(dp(12), dp(9), dp(12), dp(9))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(14)
+            }
+        }
+        root.addView(keyEt)
+
+        // Action buttons
+        val actionRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
+        actionRow.addView(TextView(activity).apply {
+            text = "/clear session"
+            setTextColor(cMuted)
+            textSize = 12f
+            typeface = Typeface.MONOSPACE
+            background = box(cInput, 10, cBorder)
+            setPadding(dp(12), dp(9), dp(12), dp(9))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                marginEnd = dp(8)
+            }
+            setOnClickListener {
+                dialog.dismiss()
+                clearSession(activity, onRefreshUi)
+            }
+        })
+        actionRow.addView(TextView(activity).apply {
+            text = "Save"
+            setTextColor(Color.WHITE)
+            textSize = 12.5f
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            background = box(cCoral, 10)
+            setPadding(dp(14), dp(9), dp(14), dp(9))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            setOnClickListener {
+                appName = nameEt.text.toString().trim().ifBlank { "My Studio App" }
+                accentColor = chosenAccent
+                StudioGeminiClient.setApiKey(activity, keyEt.text.toString())
+                dialog.dismiss()
+                onRefreshUi()
+            }
+        })
+        root.addView(actionRow)
+
+        scroll.addView(root)
+        dialog.setContentView(scroll)
+        dialog.window?.setBackgroundDrawableResource(android.R.color.transparent)
+        dialog.window?.setLayout((activity.resources.displayMetrics.widthPixels * 0.92f).toInt(), ViewGroup.LayoutParams.WRAP_CONTENT)
+        dialog.show()
     }
 
     private fun sendPromptToGemini(activity: Activity, userText: String, onRefreshUi: () -> Unit) {
@@ -590,7 +794,7 @@ object StudioTabController {
 
         var lastUiTick = 0L
         StudioGeminiClient.streamPrompt(
-            context = activity,
+            activity = activity,
             prompt = fullPrompt,
             meta = geminiMeta,
             onStreamText = { partial ->
@@ -609,13 +813,13 @@ object StudioTabController {
                 if (!extracted.isNullOrBlank()) {
                     latestCode = extracted
                     buildResult = null
-                    buildStatusText = "Code updated! Tap 'Build Signed APK' to compile."
+                    buildStatusText = "Ready — tap ▶ Build Signed APK"
                 }
                 onRefreshUi()
             },
             onError = { err ->
                 isGenerating = false
-                replyMsg.text = "⚠ $err"
+                replyMsg.text = "✗ $err"
                 onRefreshUi()
             }
         )
@@ -624,7 +828,7 @@ object StudioTabController {
     private fun triggerCloudBuild(activity: Activity, pkg: String, code: String, onRefreshUi: () -> Unit) {
         isBuilding = true
         buildResult = null
-        buildStatusText = "Sending Kotlin code to Xcluice Cloud Builder…"
+        buildStatusText = "Uploading Kotlin to Xcluice Cloud Builder…"
         onRefreshUi()
 
         StudioCloudBuilder.startBuild(
@@ -637,7 +841,7 @@ object StudioTabController {
         ) { res ->
             res.onSuccess { buildId ->
                 activeBuildId = buildId
-                buildStatusText = "Queued on GitHub Actions ($buildId)…"
+                buildStatusText = "Queued ($buildId)…"
                 onRefreshUi()
                 schedulePoll(buildId, 0, onRefreshUi)
             }.onFailure { err ->
@@ -652,7 +856,7 @@ object StudioTabController {
         if (activeBuildId != buildId) return
         if (attempt > 45) {
             isBuilding = false
-            buildStatusText = "Build is taking longer than expected. Tap Rebuild or try again shortly."
+            buildStatusText = "Build timed out. Tap Build Signed APK to retry."
             onRefreshUi()
             return
         }
@@ -665,17 +869,17 @@ object StudioTabController {
                         "success" -> {
                             isBuilding = false
                             val sz = StoreCatalog.formatBytes(status.apkSizeBytes)
-                            buildStatusText = "Signed APK Ready ($sz)! Tap Install & Test or Publish."
+                            buildStatusText = "✓ Signed APK ready ($sz)"
                             onRefreshUi()
                         }
                         "failure" -> {
                             isBuilding = false
-                            buildStatusText = "Build failed:\n${status.errorLog ?: "Compilation error"}"
+                            buildStatusText = "✗ Build failed:\n${status.errorLog ?: "Compilation error"}"
                             onRefreshUi()
                         }
                         else -> {
                             buildStatusText = when (status.status) {
-                                "queued" -> "Waiting for cloud runner… (${attempt * 5}s)"
+                                "queued" -> "Waiting for runner… (${attempt * 5}s)"
                                 "finalizing" -> "Signing & publishing APK… (${attempt * 5}s)"
                                 else -> "Compiling signed APK… (${attempt * 5}s)"
                             }
