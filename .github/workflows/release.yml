@@ -19,7 +19,8 @@ jobs:
       - name: Sync Real App Icons & Live Release Snapshot
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |\n          python3 scripts/sync_real_icons.py
+        run: |
+          python3 scripts/sync_real_icons.py
           python3 scripts/sync_real_catalog.py
           python3 scripts/patch_store_ui.py
 
