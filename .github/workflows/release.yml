@@ -54,10 +54,10 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.3.0' }}
-          name: Xcluice Play ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.3.0' }}
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.4.0' }}
+          name: Xcluice Play ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.4.0' }}
           body: |
-            - Fixed bottom navigation label alignment so Games, Apps, and Manage sit dead-center beneath each icon
-            - Replaced profile avatar with a direct Sun/Moon dark-to-light theme toggle featuring a circular-reveal screen transition animation
-            - Added native pull-down-to-refresh with a floating circular Material spinner to refresh live GitHub Releases anytime
+            - Added Me tab between Apps and Manage with full Developer Console (create account, sign in, set Company Name & Company Logo)
+            - Publish Android apps live to Xcluice Play via direct APK upload from phone (auto-reads package, version & icon) or GitHub/direct URL
+            - Automatically deletes downloaded APK files right after installation succeeds to save device storage
           files: XcluicePlay-release.apk

@@ -96,7 +96,8 @@ object DeveloperServerClient {
                     val parsed = ArrayList<Pair<StoreApp, LiveReleaseInfo>>()
                     for (i in 0 until arr.length()) {
                         val obj = arr.optJSONObject(i) ?: continue
-                        val id = obj.optString("id", "").ifBlank { continue }
+                        val id = obj.optString("id", "")
+                        if (id.isBlank()) continue
                         val name = obj.optString("name", "App")
                         val devName = obj.optString("developer", "Developer")
                         val devLogo = obj.optString("developerLogoUrl", "").ifBlank { null }
@@ -343,7 +344,6 @@ object DeveloperServerClient {
                     return fresh
                 }
 
-                // 1. Upload APK if picked from phone, or parse GitHub/URL link
                 var apkUrl = ""
                 var apkSize = 0L
                 var repoOwner = ""
@@ -384,7 +384,6 @@ object DeveloperServerClient {
                     }
                 }
 
-                // 2. Upload App Icon if provided
                 var iconUrl = input.existingIconUrl
                 if (input.iconBitmap != null) {
                     mainHandler.post { onStatus("Uploading app icon...") }
@@ -399,7 +398,6 @@ object DeveloperServerClient {
                     )
                 }
 
-                // 3. Upload Screenshots if picked
                 val shotUrls = ArrayList<String>(input.existingScreenshotUrls)
                 if (input.screenshotUris.isNotEmpty()) {
                     val t = ensureTarget()
@@ -421,7 +419,6 @@ object DeveloperServerClient {
                     }
                 }
 
-                // 4. Publish metadata to custom server
                 mainHandler.post { onStatus("Publishing to Xcluice Play...") }
                 val payload = JSONObject().apply {
                     if (!input.existingId.isNullOrBlank()) put("id", input.existingId)
