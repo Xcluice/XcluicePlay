@@ -191,6 +191,7 @@ object StudioGeminiClient {
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
             settings.databaseEnabled = true
+            settings.cacheMode = WebSettings.LOAD_DEFAULT
             settings.userAgentString = ua
             settings.setSupportMultipleWindows(false)
             val cm = CookieManager.getInstance()
@@ -235,16 +236,11 @@ object StudioGeminiClient {
                         if (rawCookie.contains("__Secure-1PSID=")) {
                             markWebSignedIn(activity)
                         }
-                        // Pre-select Tasks mode + Gemini 4 Neon model in the background
+                        // Pre-select Tasks mode + Gemini 4 Neon immediately while user is typing
                         v?.evaluateJavascript(WARMUP_TASKS_AND_NEON_JS, null)
                         val cur = activeReq
                         if (cur != null && !cur.finished && !cur.dispatched) {
-                            mainHandler.postDelayed({
-                                val still = activeReq
-                                if (still != null && still.reqId == cur.reqId && !still.finished && !still.dispatched) {
-                                    dispatchToBackgroundWebView(still)
-                                }
-                            }, 750L)
+                            dispatchToBackgroundWebView(cur)
                         }
                     }
                 }
@@ -524,17 +520,8 @@ object StudioGeminiClient {
             return
         }
 
-        if (bgPageReady) {
-            dispatchToBackgroundWebView(req)
-        } else {
-            onStep("Connecting to Google Gemini Tasks", "running")
-            mainHandler.postDelayed({
-                val still = activeReq
-                if (still != null && still.reqId == reqId && !still.finished && !still.dispatched) {
-                    dispatchToBackgroundWebView(still)
-                }
-            }, 6000L)
-        }
+        // Dispatch immediately (no waiting for full onPageFinished subresources — fast 100ms DOM readiness poll takes over)
+        dispatchToBackgroundWebView(req)
     }
 
     private fun dispatchToBackgroundWebView(req: ActiveTaskRequest) {
@@ -639,7 +626,9 @@ object StudioGeminiClient {
     private const val WARMUP_TASKS_AND_NEON_JS = """
 (function(){
   try {
-    setTimeout(function() {
+    var tries = 0;
+    function warm() {
+      tries++;
       var tabs = document.querySelectorAll('button, [role="button"], [role="tab"], a');
       for (var i = 0; i < tabs.length; i++) {
         var t = (tabs[i].innerText || tabs[i].getAttribute('aria-label') || '').trim();
@@ -648,28 +637,34 @@ object StudioGeminiClient {
           if (sel === 'false') tabs[i].click();
         }
       }
-      if (!window.__xcluiceWarmNeon) {
-        window.__xcluiceWarmNeon = true;
+      if (!window.__xcluiceNeonLocked) {
         var btns = document.querySelectorAll('button, [role="button"]');
         for (var j = 0; j < btns.length; j++) {
-          var txt = (btns[j].innerText || '').toLowerCase();
-          if (txt.length > 0 && txt.length < 36 && txt.indexOf('neon') === -1 &&
-              (txt.indexOf('hydrogen') !== -1 || txt.indexOf('flash') !== -1 || txt.indexOf('fast') !== -1 || txt.indexOf('pro') !== -1)) {
+          var txt = (btns[j].innerText || '').trim().toLowerCase();
+          if (!txt || txt.length > 36) continue;
+          if (txt.indexOf('neon') !== -1) {
+            window.__xcluiceNeonLocked = true;
+            return;
+          }
+          if (txt.indexOf('hydrogen') !== -1 || txt.indexOf('flash') !== -1 || txt.indexOf('fast') !== -1 || txt.indexOf('pro') !== -1) {
             btns[j].click();
             setTimeout(function() {
               var opts = document.querySelectorAll('[role="menuitem"], [role="option"], button');
               for (var k = 0; k < opts.length; k++) {
                 if ((opts[k].innerText || '').toLowerCase().indexOf('neon') !== -1) {
                   opts[k].click();
+                  window.__xcluiceNeonLocked = true;
                   break;
                 }
               }
-            }, 400);
-            break;
+            }, 180);
+            return;
           }
         }
       }
-    }, 800);
+      if (tries < 6 && !window.__xcluiceNeonLocked) setTimeout(warm, 250);
+    }
+    setTimeout(warm, 180);
   } catch(e){}
 })();
 """
@@ -681,6 +676,7 @@ object StudioGeminiClient {
 
   function stopPrev() {
     if (window.__xcluicePollTimer) { clearInterval(window.__xcluicePollTimer); window.__xcluicePollTimer = null; }
+    if (window.__xcluiceSendTimer) { clearInterval(window.__xcluiceSendTimer); window.__xcluiceSendTimer = null; }
     if (window.__xcluiceObserver) { try { window.__xcluiceObserver.disconnect(); } catch(e){} window.__xcluiceObserver = null; }
   }
 
@@ -747,13 +743,18 @@ object StudioGeminiClient {
   }
 
   function ensureNeonModel(cb) {
+    // Fast path: already locked to Gemini 4 Neon on this page -> 0ms delay!
+    if (window.__xcluiceNeonLocked) {
+      cb();
+      return;
+    }
     var btns = document.querySelectorAll('button, [role="button"]');
     var picker = null;
     for (var i = 0; i < btns.length; i++) {
       var t = (btns[i].innerText || '').trim().toLowerCase();
       if (!t || t.length > 36) continue;
       if (t.indexOf('neon') !== -1) {
-        bridgeStep('Model: Gemini 4 Neon', 'done');
+        window.__xcluiceNeonLocked = true;
         cb();
         return;
       }
@@ -763,11 +764,9 @@ object StudioGeminiClient {
       }
     }
     if (!picker) {
-      bridgeStep('Model: Gemini 4 Neon', 'done');
       cb();
       return;
     }
-    bridgeStep('Selecting Gemini 4 Neon', 'running');
     picker.click();
     setTimeout(function() {
       var opts = document.querySelectorAll('[role="menuitem"], [role="option"], button, [role="button"]');
@@ -776,6 +775,7 @@ object StudioGeminiClient {
         var ot = (opts[k].innerText || '').toLowerCase();
         if (ot.indexOf('neon') !== -1) {
           opts[k].click();
+          window.__xcluiceNeonLocked = true;
           picked = true;
           break;
         }
@@ -783,9 +783,8 @@ object StudioGeminiClient {
       if (!picked) {
         try { document.body.click(); } catch(e){}
       }
-      bridgeStep('Model: Gemini 4 Neon', 'done');
-      setTimeout(cb, 350);
-    }, 450);
+      setTimeout(cb, 100);
+    }, 180);
   }
 
   function getResponseNodes() {
@@ -843,7 +842,7 @@ object StudioGeminiClient {
     return false;
   }
 
-  function clickSendButton(editor) {
+  function findSendButton() {
     var sendSels = [
       'button[aria-label*="Send" i]',
       'button[aria-label*="Submit" i]',
@@ -853,27 +852,17 @@ object StudioGeminiClient {
     ];
     for (var i = 0; i < sendSels.length; i++) {
       var b = document.querySelector(sendSels[i]);
-      if (b && !b.disabled && b.getAttribute('aria-disabled') !== 'true') {
-        b.click();
-        return true;
-      }
+      if (b && !b.disabled && b.getAttribute('aria-disabled') !== 'true') return b;
     }
     var icons = document.querySelectorAll('mat-icon, span.google-symbols');
     for (var j = 0; j < icons.length; j++) {
       var nm = (icons[j].getAttribute('fonticon') || icons[j].innerText || '').trim().toLowerCase();
       if (nm === 'send' || nm === 'arrow_upward') {
         var btn = icons[j].closest('button, [role="button"]');
-        if (btn && !btn.disabled && btn.getAttribute('aria-disabled') !== 'true') {
-          btn.click();
-          return true;
-        }
+        if (btn && !btn.disabled && btn.getAttribute('aria-disabled') !== 'true') return btn;
       }
     }
-    try {
-      editor.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
-      editor.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
-    } catch(e){}
-    return false;
+    return null;
   }
 
   function submitAndObserve() {
@@ -911,11 +900,31 @@ object StudioGeminiClient {
       editor.dispatchEvent(new Event('input', { bubbles: true }));
     }
 
-    bridgeStep('Running Google Gemini Task', 'running');
+    // Click Send the exact moment Angular enables it (poll every 40ms, max 600ms)
+    var sendTries = 0;
+    function trySendNow() {
+      var btn = findSendButton();
+      if (btn) {
+        if (window.__xcluiceSendTimer) { clearInterval(window.__xcluiceSendTimer); window.__xcluiceSendTimer = null; }
+        btn.click();
+        startObserving();
+        return true;
+      }
+      sendTries++;
+      if (sendTries >= 15) {
+        if (window.__xcluiceSendTimer) { clearInterval(window.__xcluiceSendTimer); window.__xcluiceSendTimer = null; }
+        try {
+          editor.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
+          editor.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
+        } catch(e){}
+        startObserving();
+        return true;
+      }
+      return false;
+    }
 
-    setTimeout(function() {
-      clickSendButton(editor);
-
+    function startObserving() {
+      bridgeStep('Running Google Gemini Task · Neon', 'running');
       var startedAt = Date.now();
       var lastReply = '';
       var lastStep = '';
@@ -968,7 +977,7 @@ object StudioGeminiClient {
         }
       }
 
-      window.__xcluicePollTimer = setInterval(tick, 550);
+      window.__xcluicePollTimer = setInterval(tick, 280);
       try {
         window.__xcluiceObserver = new MutationObserver(function() {
           var r = extractLatestReply(baseCount, baseLastText);
@@ -981,7 +990,11 @@ object StudioGeminiClient {
         });
         window.__xcluiceObserver.observe(document.body, { childList: true, subtree: true, characterData: true });
       } catch(e){}
-    }, 300);
+    }
+
+    if (!trySendNow()) {
+      window.__xcluiceSendTimer = setInterval(trySendNow, 40);
+    }
   }
 
   var waitStart = Date.now();
@@ -994,17 +1007,18 @@ object StudioGeminiClient {
     if (ed) {
       var modeRes = ensureTasksMode();
       if (modeRes === 'navigating') return;
-      bridgeStep('Gemini Tasks mode active', 'done');
-      setTimeout(function() {
+      if (modeRes) {
+        setTimeout(function() { ensureNeonModel(submitAndObserve); }, 180);
+      } else {
         ensureNeonModel(submitAndObserve);
-      }, modeRes ? 450 : 120);
+      }
       return;
     }
     if (Date.now() - waitStart > 12000) {
       try { window.StudioBridge.onError(reqId, 'Gemini Tasks is still loading. Tap retry in a moment.'); } catch(e){}
       return;
     }
-    setTimeout(waitForDom, 400);
+    setTimeout(waitForDom, 100);
   }
   waitForDom();
 })();
