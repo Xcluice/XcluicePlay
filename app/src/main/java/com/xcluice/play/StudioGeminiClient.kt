@@ -196,7 +196,7 @@ object StudioGeminiClient {
             val cm = CookieManager.getInstance()
             cm.setAcceptCookie(true)
             cm.setAcceptThirdPartyCookies(this, true)
-            addJavascriptInterface(TasksJsBridge(activity), "StudioBridge")
+            addJavascriptInterface(TasksJsBridge(), "StudioBridge")
 
             webViewClient = object : WebViewClient() {
                 override fun shouldOverrideUrlLoading(v: WebView?, req: WebResourceRequest?): Boolean {
@@ -288,7 +288,7 @@ object StudioGeminiClient {
         }
     }
 
-    private inner class TasksJsBridge(private val activity: Activity) {
+    private class TasksJsBridge {
         @JavascriptInterface
         fun onStep(reqId: String, label: String, status: String) {
             mainHandler.post {
@@ -528,7 +528,6 @@ object StudioGeminiClient {
             dispatchToBackgroundWebView(req)
         } else {
             onStep("Connecting to Google Gemini Tasks", "running")
-            // Safety fallback in case onPageFinished already fired or SPA stayed ready
             mainHandler.postDelayed({
                 val still = activeReq
                 if (still != null && still.reqId == reqId && !still.finished && !still.dispatched) {
@@ -641,7 +640,6 @@ object StudioGeminiClient {
 (function(){
   try {
     setTimeout(function() {
-      // Ensure Task toggle is selected (not simple Chat)
       var tabs = document.querySelectorAll('button, [role="button"], [role="tab"], a');
       for (var i = 0; i < tabs.length; i++) {
         var t = (tabs[i].innerText || tabs[i].getAttribute('aria-label') || '').trim();
@@ -650,7 +648,6 @@ object StudioGeminiClient {
           if (sel === 'false') tabs[i].click();
         }
       }
-      // Prefer Gemini 4 Neon model
       if (!window.__xcluiceWarmNeon) {
         window.__xcluiceWarmNeon = true;
         var btns = document.querySelectorAll('button, [role="button"]');
@@ -729,7 +726,6 @@ object StudioGeminiClient {
   }
 
   function ensureTasksMode() {
-    // 1. Click Task / Tasks toggle if present and unselected
     var els = document.querySelectorAll('button, [role="button"], [role="tab"], a');
     for (var i = 0; i < els.length; i++) {
       var t = (els[i].innerText || els[i].getAttribute('aria-label') || '').trim();
@@ -743,7 +739,6 @@ object StudioGeminiClient {
         }
       }
     }
-    // 2. If we somehow landed on /app (simple chat) without a toggle, reload /tasks directly
     if (location.pathname === '/app' || location.pathname === '/' || location.pathname.indexOf('/app/') === 0) {
       try { window.StudioBridge.onNeedNavigateToTasks(reqId); } catch(e){}
       return 'navigating';
@@ -989,7 +984,6 @@ object StudioGeminiClient {
     }, 300);
   }
 
-  // Wait up to 12s for Gemini Tasks DOM to finish hydrating
   var waitStart = Date.now();
   function waitForDom() {
     if (hasSignInGate()) {
