@@ -13,6 +13,7 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.concurrent.Executors
@@ -55,9 +56,11 @@ object DeveloperServerClient {
 
     private const val API_BASE = "https://xcluice.vercel.app/api/play"
     private const val PREFS_NAME = "xcluice_play_dev_prefs"
+    private const val TOKEN_REFRESH_AGE_MS = 45L * 60L * 1000L // Refresh proactively before 60-min JWT expiry
 
     private val executor = Executors.newFixedThreadPool(3)
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val refreshLock = Any()
 
     fun getCurrentDeveloper(context: Context): DeveloperAccount? {
         val p = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -73,18 +76,117 @@ object DeveloperServerClient {
         )
     }
 
-    private fun saveDeveloper(context: Context, dev: DeveloperAccount) {
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+    private fun saveDeveloper(
+        context: Context,
+        dev: DeveloperAccount,
+        refreshToken: String? = null,
+        uploadTargetObj: JSONObject? = null
+    ) {
+        val editor = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
             .putString("token", dev.token)
             .putString("userId", dev.userId)
             .putString("username", dev.username)
             .putString("companyName", dev.companyName)
             .putString("logoUrl", dev.logoUrl)
+            .putLong("tokenSavedAt", System.currentTimeMillis())
+        if (!refreshToken.isNullOrBlank()) {
+            editor.putString("refreshToken", refreshToken)
+        }
+        if (uploadTargetObj != null) {
+            editor.putString("ut_uploadBaseUrl", uploadTargetObj.optString("uploadBaseUrl", ""))
+            editor.putString("ut_publicBaseUrl", uploadTargetObj.optString("publicBaseUrl", ""))
+            editor.putString("ut_apiKey", uploadTargetObj.optString("apiKey", ""))
+            editor.putString("ut_prefix", uploadTargetObj.optString("prefix", ""))
+        }
+        editor.apply()
+    }
+
+    private fun getCachedUploadTarget(context: Context): UploadTarget? {
+        val p = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val u = p.getString("ut_uploadBaseUrl", "") ?: ""
+        val pub = p.getString("ut_publicBaseUrl", "") ?: ""
+        val key = p.getString("ut_apiKey", "") ?: ""
+        val pre = p.getString("ut_prefix", "") ?: ""
+        if (u.isBlank() || pub.isBlank() || key.isBlank() || pre.isBlank()) return null
+        return UploadTarget(u, pub, key, pre)
+    }
+
+    private fun saveUploadTarget(context: Context, t: UploadTarget) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+            .putString("ut_uploadBaseUrl", t.uploadBaseUrl)
+            .putString("ut_publicBaseUrl", t.publicBaseUrl)
+            .putString("ut_apiKey", t.apiKey)
+            .putString("ut_prefix", t.prefix)
             .apply()
     }
 
     fun signOut(context: Context) {
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit().clear().apply()
+    }
+
+    private fun ensureFreshToken(context: Context, force: Boolean = false): String {
+        synchronized(refreshLock) {
+            val p = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val currentToken = p.getString("token", "") ?: ""
+            val refreshToken = p.getString("refreshToken", "") ?: ""
+            val savedAt = p.getLong("tokenSavedAt", 0L)
+            val age = System.currentTimeMillis() - savedAt
+
+            if (!force && currentToken.isNotBlank() && (savedAt > 0L && age < TOKEN_REFRESH_AGE_MS)) {
+                return currentToken
+            }
+            if (refreshToken.isBlank()) {
+                return currentToken
+            }
+
+            try {
+                val resp = apiPost(
+                    "$API_BASE?action=refresh",
+                    JSONObject().apply { put("refreshToken", refreshToken) },
+                    null
+                )
+                if (resp.optBoolean("ok", false)) {
+                    val newToken = resp.optString("token", "")
+                    val newRefresh = resp.optString("refreshToken", refreshToken)
+                    if (newToken.isNotBlank()) {
+                        val ed = p.edit()
+                            .putString("token", newToken)
+                            .putString("refreshToken", newRefresh)
+                            .putLong("tokenSavedAt", System.currentTimeMillis())
+                        resp.optJSONObject("uploadTarget")?.let { ut ->
+                            ed.putString("ut_uploadBaseUrl", ut.optString("uploadBaseUrl", ""))
+                            ed.putString("ut_publicBaseUrl", ut.optString("publicBaseUrl", ""))
+                            ed.putString("ut_apiKey", ut.optString("apiKey", ""))
+                            ed.putString("ut_prefix", ut.optString("prefix", ""))
+                        }
+                        ed.apply()
+                        return newToken
+                    }
+                }
+            } catch (_: Exception) {
+                // Fall back to existing token if offline; caller will handle errors
+            }
+            return currentToken
+        }
+    }
+
+    private fun isAuthError(resp: JSONObject): Boolean {
+        val code = resp.optInt("_httpCode", 200)
+        val err = resp.optString("error", "").lowercase()
+        return code == 401 || err.contains("session expired") || err.contains("jwt") || err.contains("expired")
+    }
+
+    private fun apiPostAuthed(context: Context, urlStr: String, body: JSONObject): JSONObject {
+        var token = ensureFreshToken(context, force = false)
+        var resp = apiPost(urlStr, body, token)
+        if (!resp.optBoolean("ok", false) && isAuthError(resp)) {
+            val refreshed = ensureFreshToken(context, force = true)
+            if (refreshed.isNotBlank() && refreshed != token) {
+                token = refreshed
+                resp = apiPost(urlStr, body, token)
+            }
+        }
+        return resp
     }
 
     fun fetchCommunityCatalog(onDone: (Boolean) -> Unit) {
@@ -208,15 +310,26 @@ object DeveloperServerClient {
                     return@execute
                 }
                 val token = resp.getString("token")
+                val refreshToken = resp.optString("refreshToken", "")
                 val devObj = resp.getJSONObject("developer")
+                val utObj = resp.optJSONObject("uploadTarget")
                 var logoUrl = devObj.optString("logoUrl", "")
 
+                val initialAccount = DeveloperAccount(
+                    token = token,
+                    userId = devObj.getString("userId"),
+                    username = devObj.optString("username", username.trim()),
+                    companyName = companyName.trim(),
+                    logoUrl = logoUrl
+                )
+                saveDeveloper(context, initialAccount, refreshToken, utObj)
+
                 if (logoBitmap != null) {
-                    val target = getUploadTarget(token)
+                    val target = resolveUploadTarget(context)
                     val pngBytes = bitmapToPngBytes(logoBitmap, 320)
-                    logoUrl = uploadBytesToTarget(
+                    logoUrl = uploadBytesWithRetry(
+                        context = context,
                         target = target,
-                        token = token,
                         relativeName = "logo_${System.currentTimeMillis()}.png",
                         contentType = "image/png",
                         data = pngBytes
@@ -225,18 +338,12 @@ object DeveloperServerClient {
                         put("companyName", companyName.trim())
                         put("logoUrl", logoUrl)
                     }
-                    apiPost("$API_BASE?action=profile", profPayload, token)
+                    apiPostAuthed(context, "$API_BASE?action=profile", profPayload)
                 }
 
-                val account = DeveloperAccount(
-                    token = token,
-                    userId = devObj.getString("userId"),
-                    username = devObj.optString("username", username.trim()),
-                    companyName = companyName.trim(),
-                    logoUrl = logoUrl
-                )
-                saveDeveloper(context, account)
-                mainHandler.post { onResult(Result.success(account)) }
+                val finalAccount = initialAccount.copy(logoUrl = logoUrl)
+                saveDeveloper(context, finalAccount, refreshToken, utObj)
+                mainHandler.post { onResult(Result.success(finalAccount)) }
             } catch (e: Exception) {
                 mainHandler.post { onResult(Result.failure(e)) }
             }
@@ -262,7 +369,9 @@ object DeveloperServerClient {
                     return@execute
                 }
                 val token = resp.getString("token")
+                val refreshToken = resp.optString("refreshToken", "")
                 val devObj = resp.getJSONObject("developer")
+                val utObj = resp.optJSONObject("uploadTarget")
                 val account = DeveloperAccount(
                     token = token,
                     userId = devObj.getString("userId"),
@@ -270,7 +379,7 @@ object DeveloperServerClient {
                     companyName = devObj.optString("companyName", username.trim()),
                     logoUrl = devObj.optString("logoUrl", "")
                 )
-                saveDeveloper(context, account)
+                saveDeveloper(context, account, refreshToken, utObj)
                 mainHandler.post { onResult(Result.success(account)) }
             } catch (e: Exception) {
                 mainHandler.post { onResult(Result.failure(e)) }
@@ -291,13 +400,14 @@ object DeveloperServerClient {
         }
         executor.execute {
             try {
+                ensureFreshToken(context, force = false)
                 var logoUrl = current.logoUrl
                 if (newLogoBitmap != null) {
-                    val target = getUploadTarget(current.token)
+                    val target = resolveUploadTarget(context)
                     val pngBytes = bitmapToPngBytes(newLogoBitmap, 320)
-                    logoUrl = uploadBytesToTarget(
+                    logoUrl = uploadBytesWithRetry(
+                        context = context,
                         target = target,
-                        token = current.token,
                         relativeName = "logo_${System.currentTimeMillis()}.png",
                         contentType = "image/png",
                         data = pngBytes
@@ -307,13 +417,14 @@ object DeveloperServerClient {
                     put("companyName", companyName.trim())
                     put("logoUrl", logoUrl)
                 }
-                val resp = apiPost("$API_BASE?action=profile", payload, current.token)
+                val resp = apiPostAuthed(context, "$API_BASE?action=profile", payload)
                 if (!resp.optBoolean("ok", false)) {
                     val err = resp.optString("error", "Profile update failed")
                     mainHandler.post { onResult(Result.failure(Exception(err))) }
                     return@execute
                 }
-                val updated = current.copy(companyName = companyName.trim(), logoUrl = logoUrl)
+                val freshToken = getCurrentDeveloper(context)?.token ?: current.token
+                val updated = current.copy(token = freshToken, companyName = companyName.trim(), logoUrl = logoUrl)
                 saveDeveloper(context, updated)
                 mainHandler.post { onResult(Result.success(updated)) }
             } catch (e: Exception) {
@@ -335,13 +446,16 @@ object DeveloperServerClient {
         }
         executor.execute {
             try {
+                mainHandler.post { onStatus("Checking session...") }
+                ensureFreshToken(context, force = false)
+
                 var target: UploadTarget? = null
                 fun ensureTarget(): UploadTarget {
                     val t = target
                     if (t != null) return t
-                    val fresh = getUploadTarget(dev.token)
-                    target = fresh
-                    return fresh
+                    val resolved = resolveUploadTarget(context)
+                    target = resolved
+                    return resolved
                 }
 
                 var apkUrl = ""
@@ -354,9 +468,9 @@ object DeveloperServerClient {
                     apkSize = input.stagedApkFile.length()
                     val t = ensureTarget()
                     mainHandler.post { onStatus("Uploading APK (0%)...") }
-                    apkUrl = uploadFileToTarget(
+                    apkUrl = uploadFileWithRetry(
+                        context = context,
                         target = t,
-                        token = dev.token,
                         relativeName = "apk_${System.currentTimeMillis()}.apk",
                         contentType = "application/octet-stream",
                         file = input.stagedApkFile
@@ -389,9 +503,9 @@ object DeveloperServerClient {
                     mainHandler.post { onStatus("Uploading app icon...") }
                     val t = ensureTarget()
                     val iconBytes = bitmapToPngBytes(input.iconBitmap, 256)
-                    iconUrl = uploadBytesToTarget(
+                    iconUrl = uploadBytesWithRetry(
+                        context = context,
                         target = t,
-                        token = dev.token,
                         relativeName = "icon_${System.currentTimeMillis()}.png",
                         contentType = "image/png",
                         data = iconBytes
@@ -406,9 +520,9 @@ object DeveloperServerClient {
                         val bmp = decodeScaledBitmap(context, uri, 1080)
                         if (bmp != null) {
                             val jpgBytes = bitmapToJpegBytes(bmp, 82)
-                            val u = uploadBytesToTarget(
+                            val u = uploadBytesWithRetry(
+                                context = context,
                                 target = t,
-                                token = dev.token,
                                 relativeName = "shot_${System.currentTimeMillis()}_$idx.jpg",
                                 contentType = "image/jpeg",
                                 data = jpgBytes
@@ -437,7 +551,7 @@ object DeveloperServerClient {
                     put("repoName", repoName)
                     put("releasePageUrl", releasePageUrl)
                 }
-                val resp = apiPost("$API_BASE?action=publish", payload, dev.token)
+                val resp = apiPostAuthed(context, "$API_BASE?action=publish", payload)
                 if (!resp.optBoolean("ok", false)) {
                     val err = resp.optString("error", "Publish failed")
                     mainHandler.post { onResult(Result.failure(Exception(err))) }
@@ -459,7 +573,7 @@ object DeveloperServerClient {
         executor.execute {
             try {
                 val payload = JSONObject().apply { put("id", appId) }
-                val resp = apiPost("$API_BASE?action=delete", payload, dev.token)
+                val resp = apiPostAuthed(context, "$API_BASE?action=delete", payload)
                 if (!resp.optBoolean("ok", false)) {
                     val err = resp.optString("error", "Delete failed")
                     mainHandler.post { onResult(Result.failure(Exception(err))) }
@@ -479,7 +593,7 @@ object DeveloperServerClient {
                 if (staged.exists()) staged.delete()
                 context.contentResolver.openInputStream(uri)?.use { input ->
                     FileOutputStream(staged).use { output ->
-                        val buf = ByteArray(16 * 1024)
+                        val buf = ByteArray(32 * 1024)
                         while (true) {
                             val r = input.read(buf)
                             if (r == -1) break
@@ -590,17 +704,73 @@ object DeveloperServerClient {
         val prefix: String
     )
 
-    private fun getUploadTarget(token: String): UploadTarget {
-        val resp = apiGet("$API_BASE?action=upload_target", token)
+    private fun resolveUploadTarget(context: Context): UploadTarget {
+        getCachedUploadTarget(context)?.let { return it }
+        var token = ensureFreshToken(context, force = false)
+        var resp = apiGet("$API_BASE?action=upload_target", token)
+        if (!resp.optBoolean("ok", false) && isAuthError(resp)) {
+            val refreshed = ensureFreshToken(context, force = true)
+            if (refreshed.isNotBlank()) {
+                token = refreshed
+                resp = apiGet("$API_BASE?action=upload_target", token)
+            }
+        }
         if (!resp.optBoolean("ok", false)) {
             throw Exception(resp.optString("error", "Could not initialize upload"))
         }
-        return UploadTarget(
+        val t = UploadTarget(
             uploadBaseUrl = resp.getString("uploadBaseUrl"),
             publicBaseUrl = resp.getString("publicBaseUrl"),
             apiKey = resp.getString("apiKey"),
             prefix = resp.getString("prefix")
         )
+        saveUploadTarget(context, t)
+        return t
+    }
+
+    private fun uploadBytesWithRetry(
+        context: Context,
+        target: UploadTarget,
+        relativeName: String,
+        contentType: String,
+        data: ByteArray
+    ): String {
+        var lastErr: Exception? = null
+        for (attempt in 1..2) {
+            val token = ensureFreshToken(context, force = (attempt > 1))
+            try {
+                return uploadBytesToTarget(target, token, relativeName, contentType, data)
+            } catch (e: Exception) {
+                lastErr = e
+                val msg = (e.message ?: "").lowercase()
+                val shouldRetry = attempt == 1 && (e is IOException || msg.contains("401") || msg.contains("403") || msg.contains("exp") || msg.contains("jwt") || msg.contains("timeout"))
+                if (!shouldRetry) throw e
+            }
+        }
+        throw lastErr ?: Exception("Upload failed")
+    }
+
+    private fun uploadFileWithRetry(
+        context: Context,
+        target: UploadTarget,
+        relativeName: String,
+        contentType: String,
+        file: File,
+        onProgress: (Int) -> Unit
+    ): String {
+        var lastErr: Exception? = null
+        for (attempt in 1..2) {
+            val token = ensureFreshToken(context, force = (attempt > 1))
+            try {
+                return uploadFileToTarget(target, token, relativeName, contentType, file, onProgress)
+            } catch (e: Exception) {
+                lastErr = e
+                val msg = (e.message ?: "").lowercase()
+                val shouldRetry = attempt == 1 && (e is IOException || msg.contains("401") || msg.contains("403") || msg.contains("exp") || msg.contains("jwt") || msg.contains("timeout"))
+                if (!shouldRetry) throw e
+            }
+        }
+        throw lastErr ?: Exception("APK upload failed")
     }
 
     private fun uploadBytesToTarget(
@@ -614,23 +784,28 @@ object DeveloperServerClient {
         val url = "${target.uploadBaseUrl}/$fullPath"
         val conn = (URL(url).openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
-            connectTimeout = 15000
-            readTimeout = 30000
+            connectTimeout = 30_000
+            readTimeout = 90_000
             doOutput = true
             setFixedLengthStreamingMode(data.size)
             setRequestProperty("apikey", target.apiKey)
             setRequestProperty("Authorization", "Bearer $token")
             setRequestProperty("Content-Type", contentType)
             setRequestProperty("x-upsert", "true")
+            setRequestProperty("Connection", "close")
             setRequestProperty("User-Agent", "XcluicePlay-Android/1.4")
         }
-        conn.outputStream.use { it.write(data) }
-        val code = conn.responseCode
-        if (code !in 200..299) {
-            val err = conn.errorStream?.bufferedReader()?.use { it.readText() } ?: "HTTP $code"
-            throw Exception("Upload failed ($code): $err")
+        try {
+            conn.outputStream.use { it.write(data) }
+            val code = conn.responseCode
+            if (code !in 200..299) {
+                val err = conn.errorStream?.bufferedReader()?.use { it.readText() } ?: "HTTP $code"
+                throw Exception("Upload failed ($code): $err")
+            }
+            return "${target.publicBaseUrl}/$fullPath"
+        } finally {
+            conn.disconnect()
         }
-        return "${target.publicBaseUrl}/$fullPath"
     }
 
     private fun uploadFileToTarget(
@@ -646,76 +821,112 @@ object DeveloperServerClient {
         val total = file.length().coerceAtLeast(1L)
         val conn = (URL(url).openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
-            connectTimeout = 20000
-            readTimeout = 120000
+            connectTimeout = 45_000
+            readTimeout = 300_000
             doOutput = true
             setFixedLengthStreamingMode(total)
             setRequestProperty("apikey", target.apiKey)
             setRequestProperty("Authorization", "Bearer $token")
             setRequestProperty("Content-Type", contentType)
             setRequestProperty("x-upsert", "true")
+            setRequestProperty("Connection", "close")
             setRequestProperty("User-Agent", "XcluicePlay-Android/1.4")
         }
-        val buf = ByteArray(16 * 1024)
-        var sent = 0L
-        var lastPct = -1
-        FileInputStream(file).use { input ->
-            conn.outputStream.use { output ->
-                while (true) {
-                    val r = input.read(buf)
-                    if (r == -1) break
-                    output.write(buf, 0, r)
-                    sent += r
-                    val pct = ((sent * 100L) / total).toInt().coerceIn(0, 100)
-                    if (pct != lastPct) {
-                        lastPct = pct
-                        onProgress(pct)
+        try {
+            val buf = ByteArray(64 * 1024)
+            var sent = 0L
+            var lastPct = -1
+            FileInputStream(file).use { input ->
+                conn.outputStream.use { output ->
+                    while (true) {
+                        val r = input.read(buf)
+                        if (r == -1) break
+                        output.write(buf, 0, r)
+                        sent += r
+                        val pct = ((sent * 100L) / total).toInt().coerceIn(0, 100)
+                        if (pct != lastPct) {
+                            lastPct = pct
+                            onProgress(pct)
+                        }
                     }
+                    output.flush()
                 }
             }
+            val code = conn.responseCode
+            if (code !in 200..299) {
+                val err = conn.errorStream?.bufferedReader()?.use { it.readText() } ?: "HTTP $code"
+                throw Exception("APK upload failed ($code): $err")
+            }
+            return "${target.publicBaseUrl}/$fullPath"
+        } finally {
+            conn.disconnect()
         }
-        val code = conn.responseCode
-        if (code !in 200..299) {
-            val err = conn.errorStream?.bufferedReader()?.use { it.readText() } ?: "HTTP $code"
-            throw Exception("APK upload failed ($code): $err")
-        }
-        return "${target.publicBaseUrl}/$fullPath"
     }
 
     private fun apiGet(urlStr: String, token: String? = null): JSONObject {
-        val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
-            requestMethod = "GET"
-            connectTimeout = 12000
-            readTimeout = 15000
-            setRequestProperty("Accept", "application/json")
-            setRequestProperty("User-Agent", "XcluicePlay-Android/1.4")
-            if (!token.isNullOrBlank()) {
-                setRequestProperty("Authorization", "Bearer $token")
+        var lastErr: Exception? = null
+        for (attempt in 1..2) {
+            val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 30_000
+                readTimeout = 45_000
+                setRequestProperty("Accept", "application/json")
+                setRequestProperty("Connection", "close")
+                setRequestProperty("User-Agent", "XcluicePlay-Android/1.4")
+                if (!token.isNullOrBlank()) {
+                    setRequestProperty("Authorization", "Bearer $token")
+                }
+            }
+            try {
+                val code = conn.responseCode
+                val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+                val text = stream?.bufferedReader()?.use { it.readText() } ?: "{}"
+                val obj = try { JSONObject(text) } catch (_: Exception) { JSONObject() }
+                obj.put("_httpCode", code)
+                return obj
+            } catch (e: IOException) {
+                lastErr = e
+                if (attempt == 2) throw e
+            } finally {
+                conn.disconnect()
             }
         }
-        val stream = if (conn.responseCode in 200..299) conn.inputStream else conn.errorStream
-        val text = stream?.bufferedReader()?.use { it.readText() } ?: "{}"
-        return try { JSONObject(text) } catch (_: Exception) { JSONObject() }
+        throw lastErr ?: IOException("Network request failed")
     }
 
     private fun apiPost(urlStr: String, body: JSONObject, token: String?): JSONObject {
         val bytes = body.toString().toByteArray(Charsets.UTF_8)
-        val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
-            requestMethod = "POST"
-            connectTimeout = 12000
-            readTimeout = 20000
-            doOutput = true
-            setFixedLengthStreamingMode(bytes.size)
-            setRequestProperty("Content-Type", "application/json; charset=utf-8")
-            setRequestProperty("Accept", "application/json")
-            setRequestProperty("User-Agent", "XcluicePlay-Android/1.4")
-            if (!token.isNullOrBlank()) {
-                setRequestProperty("Authorization", "Bearer $token")
+        var lastErr: Exception? = null
+        for (attempt in 1..2) {
+            val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = 30_000
+                readTimeout = 45_000
+                doOutput = true
+                setFixedLengthStreamingMode(bytes.size)
+                setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                setRequestProperty("Accept", "application/json")
+                setRequestProperty("Connection", "close")
+                setRequestProperty("User-Agent", "XcluicePlay-Android/1.4")
+                if (!token.isNullOrBlank()) {
+                    setRequestProperty("Authorization", "Bearer $token")
+                }
+            }
+            try {
+                conn.outputStream.use { it.write(bytes) }
+                val code = conn.responseCode
+                val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+                val text = stream?.bufferedReader()?.use { it.readText() } ?: "{}"
+                val obj = try { JSONObject(text) } catch (_: Exception) { JSONObject() }
+                obj.put("_httpCode", code)
+                return obj
+            } catch (e: IOException) {
+                lastErr = e
+                if (attempt == 2) throw e
+            } finally {
+                conn.disconnect()
             }
         }
-        conn.outputStream.use { it.write(bytes) }
-        val stream = if (conn.responseCode in 200..299) conn.inputStream else conn.errorStream
-        val text = stream?.bufferedReader()?.use { it.readText() } ?: "{}"
-        return try { JSONObject(text) } catch (_: Exception) { JSONObject() }
+        throw lastErr ?: IOException("Network request failed")
     }
 }

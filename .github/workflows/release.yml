@@ -55,9 +55,9 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.4.2' }}
-          name: Xcluice Play ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.4.2' }}
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.4.3' }}
+          name: Xcluice Play ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.4.3' }}
           body: |
-            - Added dedicated Update button on every published app in Me -> My Apps to push new APK releases with fresh What's New notes
-            - Backend automatically deletes the old release APK (plus replaced icons/screenshots) from storage whenever you push an update or delete an app
+            - Persistent developer login: saves and auto-rotates refresh tokens silently so your session never expires
+            - Fixed mobile upload failures & fast timeouts: increased API/image/APK timeouts (up to 5 min for large APKs), cached upload target, 64 KB streaming buffer, clean socket closing, and automatic retry on transient drops
           files: XcluicePlay-release.apk
