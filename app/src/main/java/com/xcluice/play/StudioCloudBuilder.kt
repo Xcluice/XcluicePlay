@@ -26,6 +26,38 @@ object StudioCloudBuilder {
     private val executor = Executors.newFixedThreadPool(2)
     private val mainHandler = Handler(Looper.getMainLooper())
 
+    /**
+     * Smart Gemini Task wrapper: handles ANY coding, planning, debugging, or autonomous Android app task.
+     * Only requires MainActivity.kt when the user asks to build/create/edit an Android app.
+     */
+    fun buildAgentTaskPrompt(
+        appName: String,
+        packageName: String,
+        accentColor: String,
+        userRequest: String,
+        isFollowUp: Boolean,
+        hasExistingCode: Boolean
+    ): String {
+        val lower = userRequest.lowercase()
+        val wantsApp = hasExistingCode ||
+            lower.contains("build") || lower.contains("create an app") || lower.contains("make an app") ||
+            lower.contains("android app") || lower.contains("apk") || lower.contains("calculator") ||
+            lower.contains("timer") || lower.contains("tracker") || lower.contains("game") ||
+            lower.contains("fix this kotlin")
+
+        if (!wantsApp) {
+            return """
+You are Xcluice Studio, an autonomous Gemini coding & task agent running inside Xcluice Play.
+Complete this user task cleanly, concisely, and thoroughly:
+"$userRequest"
+
+If the task involves a plan or checklist, present clear concise steps. If the user asks to build an Android app later, you can output a complete pure-native `MainActivity.kt` in a ```kotlin block.
+            """.trimIndent()
+        }
+
+        return buildSystemWrappedPrompt(appName, packageName, accentColor, userRequest, isFollowUp)
+    }
+
     fun buildSystemWrappedPrompt(
         appName: String,
         packageName: String,
@@ -40,15 +72,15 @@ $userRequest
 
 CRITICAL RULES:
 - Return the COMPLETE updated `MainActivity.kt` inside a single ```kotlin ... ``` code fence.
-- Use ONLY pure native Android OS APIs (`android.app.Activity`, `android.widget.*`, `android.view.*`, `android.graphics.*`, `android.os.*`, `android.content.*`, `android.webkit.*`, `android.media.*`, `android.hardware.*`).
+- Use ONLY pure native Android OS APIs (`android.app.Activity`, `android.widget.*`, `android.view.*`, `android.graphics.*`, `android.animation.*`, `android.os.*`, `android.content.*`, `android.webkit.*`, `android.media.*`, `android.hardware.*`).
 - NEVER import `androidx.*`, `com.google.android.material.*`, or Jetpack Compose.
 - Package MUST be `package $packageName`, class MUST be `class MainActivity : Activity()`.
-- Keep it clean, polished, responsive, with proper status bar / padding and zero crashes on Android 8.0+ (minSdk 26).
+- Include smooth native animations and crisp drawn icons (no unicode symbols), proper status bar padding, and zero crashes on Android 8.0+ (minSdk 26).
             """.trimIndent()
         }
         return """
-You are Xcluice Play Studio, an expert pure-native Android Kotlin app builder.
-Build a complete, polished, self-contained Android app for this request:
+You are Xcluice Studio, an autonomous Gemini Android engineering agent.
+Execute this task and build a complete, polished, self-contained Android app:
 "$userRequest"
 
 App metadata:
@@ -59,10 +91,10 @@ App metadata:
 CRITICAL RULES (MUST FOLLOW SO CLOUD GRADLE BUILD SUCCEEDS):
 1. Return the COMPLETE, self-contained `MainActivity.kt` inside a single ```kotlin ... ``` code fence.
 2. Package MUST be `package $packageName` and main class MUST be `class MainActivity : Activity()`.
-3. Use ONLY standard Android SDK APIs (`android.app.*`, `android.widget.*`, `android.view.*`, `android.graphics.*`, `android.graphics.drawable.*`, `android.os.*`, `android.content.*`, `android.text.*`, `android.webkit.*`, `android.media.*`, `org.json.*`, `java.*`, `kotlin.*`).
-4. NEVER import `androidx.*`, `com.google.android.material.*`, `R.layout.*`, `R.id.*`, or Jetpack Compose — build the entire UI programmatically in Kotlin with rounded `GradientDrawable` cards, clean typography, dark/light friendly styling, and proper system bar padding.
-5. Make every button, input, and feature genuinely functional and fun to use.
-6. Before the ```kotlin block, give a short 2-line summary of what you built.
+3. Use ONLY standard Android SDK APIs (`android.app.*`, `android.widget.*`, `android.view.*`, `android.graphics.*`, `android.graphics.drawable.*`, `android.animation.*`, `android.os.*`, `android.content.*`, `android.text.*`, `android.webkit.*`, `android.media.*`, `org.json.*`, `java.*`, `kotlin.*`).
+4. NEVER import `androidx.*`, `com.google.android.material.*`, `R.layout.*`, `R.id.*`, or Jetpack Compose — build the entire UI programmatically in Kotlin with rounded `GradientDrawable` cards, smooth native animations, crisp typography, and proper system bar padding.
+5. Make every button, input, and feature genuinely functional.
+6. Before the ```kotlin block, give a short 2-line task summary of what you built.
         """.trimIndent()
     }
 
@@ -78,8 +110,8 @@ CRITICAL RULES (MUST FOLLOW SO CLOUD GRADLE BUILD SUCCEEDS):
     }
 
     fun stripCodeBlocksForChat(geminiReply: String): String {
-        val cleaned = Regex("```[\\s\\S]*?```").replace(geminiReply, "\n[Generated MainActivity.kt — ready to build]\n").trim()
-        return if (cleaned.length > 420) cleaned.take(420) + "…" else cleaned
+        val cleaned = Regex("```[\\s\\S]*?```").replace(geminiReply, "\n[Updated MainActivity.kt]\n").trim()
+        return if (cleaned.length > 520) cleaned.take(520) + "..." else cleaned
     }
 
     fun slugPackage(appName: String): String {
@@ -98,7 +130,7 @@ CRITICAL RULES (MUST FOLLOW SO CLOUD GRADLE BUILD SUCCEEDS):
     ) {
         val dev = DeveloperServerClient.getCurrentDeveloper(context)
         if (dev == null) {
-            onResult(Result.failure(Exception("Sign in to your Xcluice Play Developer Account in Me → Console first.")))
+            onResult(Result.failure(Exception("Sign in to your Xcluice Play Developer Account in Me -> Console first.")))
             return
         }
         executor.execute {

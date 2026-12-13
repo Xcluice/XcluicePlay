@@ -19,7 +19,8 @@ object StudioIcons {
     enum class Kind {
         BACK, CLOSE, SPARKLE, TERMINAL, SLIDERS, PLUS, ARROW_UP, STOP,
         FILE_CODE, COPY, CHEVRON_DOWN, CHEVRON_UP, PLAY, WRENCH,
-        DOWNLOAD, UPLOAD, CHECK, ALERT, CLOCK, GRID, LIST_CHECK
+        DOWNLOAD, UPLOAD, CHECK, ALERT, CLOCK, GRID, LIST_CHECK,
+        SIDEBAR, TRASH, MESSAGE
     }
 
     fun view(context: Context, kind: Kind, sizeDp: Int, color: Int): ImageView {
@@ -175,6 +176,22 @@ object StudioIcons {
                         val p2 = Path().apply { moveTo(4f, 16f); lineTo(6f, 18f); lineTo(9.5f, 14f) }
                         canvas.drawPath(p2, strokePaint)
                         canvas.drawLine(12.5f, 16f, 20f, 16f, strokePaint)
+                    }
+                    Kind.SIDEBAR -> {
+                        canvas.drawRoundRect(RectF(3f, 4f, 21f, 20f), 2.5f, 2.5f, strokePaint)
+                        canvas.drawLine(9f, 4f, 9f, 20f, strokePaint)
+                    }
+                    Kind.TRASH -> {
+                        canvas.drawLine(4f, 7f, 20f, 7f, strokePaint)
+                        canvas.drawLine(9f, 4f, 15f, 4f, strokePaint)
+                        val p = Path().apply { moveTo(6f, 7f); lineTo(7f, 20f); lineTo(17f, 20f); lineTo(18f, 7f) }
+                        canvas.drawPath(p, strokePaint)
+                    }
+                    Kind.MESSAGE -> {
+                        val p = Path().apply {
+                            moveTo(4f, 5f); lineTo(20f, 5f); lineTo(20f, 16f); lineTo(9f, 16f); lineTo(5f, 20f); lineTo(5f, 16f); lineTo(4f, 16f); close()
+                        }
+                        canvas.drawPath(p, strokePaint)
                     }
                 }
                 canvas.restore()
