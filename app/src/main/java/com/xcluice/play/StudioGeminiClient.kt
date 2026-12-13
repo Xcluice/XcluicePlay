@@ -290,7 +290,7 @@ object StudioGeminiClient {
                         val run = pendingRun
                         if (run != null) {
                             pendingRun = null
-                            mainHandler.postDelayed(run, 600L)
+                            mainHandler.postDelayed({ run() }, 600L)
                         }
                     }
                 }
@@ -362,7 +362,6 @@ object StudioGeminiClient {
                 if (!(wv.url ?: "").contains("gemini.google.com")) {
                     wv.loadUrl(GEMINI_APP_URL)
                 }
-                // Safety timeout if page never finishes loading
                 mainHandler.postDelayed({
                     if (pendingRun != null && activeInFlight.compareAndSet(true, false)) {
                         pendingRun = null
