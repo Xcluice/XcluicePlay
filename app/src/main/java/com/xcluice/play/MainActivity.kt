@@ -1,10 +1,13 @@
 package com.xcluice.play
 
+import android.animation.Animator
+import android.animation.AnimatorListenerAdapter
 import android.app.Activity
-import android.app.AlertDialog
 import android.content.Intent
 import android.content.res.ColorStateList
 import android.content.res.Configuration
+import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.Drawable
@@ -21,6 +24,7 @@ import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewAnimationUtils
 import android.view.ViewGroup
 import android.view.animation.DecelerateInterpolator
 import android.view.animation.OvershootInterpolator
@@ -32,6 +36,8 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.math.hypot
 
 class MainActivity : Activity() {
 
@@ -50,12 +56,15 @@ class MainActivity : Activity() {
     private val activeStatusTextByApp = HashMap<String, MutableList<TextView>>()
     private val activeHeroBtnByApp = HashMap<String, TextView>()
 
+    private lateinit var rootFrame: FrameLayout
     private lateinit var rootContainer: LinearLayout
+    private lateinit var pullToRefresh: PullToRefreshLayout
     private lateinit var mainScroll: ScrollView
     private lateinit var contentContainer: LinearLayout
     private lateinit var subTabsContainer: LinearLayout
     private lateinit var bottomNavContainer: LinearLayout
     private lateinit var bellBadgeView: TextView
+    private lateinit var themeToggleIcon: ImageView
     private lateinit var searchEditText: EditText
     private lateinit var clearSearchBtn: ImageView
     private lateinit var detailOverlay: FrameLayout
@@ -85,7 +94,7 @@ class MainActivity : Activity() {
 
         StoreCatalog.preloadBundledSnapshot(this)
 
-        buildShell()
+        buildShell(animateContent = true)
         DownloadManagerEngine.addListener(downloadListener)
         InstallResultReceiver.onInstallEvent = { _, _, _ ->
             mainHandler.post {
@@ -123,8 +132,31 @@ class MainActivity : Activity() {
         prefs.edit().putStringSet("wishlist_ids", HashSet(wishlist)).apply()
     }
 
-    private fun refreshAllReleases(force: Boolean) {
-        StoreCatalog.APPS.forEach { app ->
+    private fun refreshAllReleases(force: Boolean, onAllFinished: (() -> Unit)? = null) {
+        val publicApps = StoreCatalog.APPS.filter { it.isPublicRelease }
+        if (publicApps.isEmpty()) {
+            onAllFinished?.invoke()
+            return
+        }
+        val remaining = AtomicInteger(publicApps.size)
+        val startTime = System.currentTimeMillis()
+        var completed = false
+
+        val finishOnce = {
+            if (!completed) {
+                completed = true
+                val elapsed = System.currentTimeMillis() - startTime
+                val delay = (650L - elapsed).coerceAtLeast(0L)
+                mainHandler.postDelayed({
+                    onAllFinished?.invoke()
+                }, delay)
+            }
+        }
+
+        // Safety timeout so pull-to-refresh never hangs on slow networks
+        mainHandler.postDelayed({ finishOnce() }, 5500L)
+
+        publicApps.forEach { app ->
             StoreCatalog.fetchReleaseAsync(app, forceRefresh = force) {
                 mainHandler.post {
                     updateRealUpdateBadges()
@@ -132,7 +164,85 @@ class MainActivity : Activity() {
                     if (activeDetailApp?.id == app.id) {
                         renderDetailOverlay(app)
                     }
+                    if (remaining.decrementAndGet() <= 0) {
+                        finishOnce()
+                    }
                 }
+            }
+        }
+    }
+
+    private fun toggleThemeAnimated(anchor: View) {
+        val w = rootFrame.width
+        val h = rootFrame.height
+        if (w <= 0 || h <= 0) {
+            isDark = !isDark
+            prefs.edit().putBoolean("dark_mode", isDark).apply()
+            buildShell(animateContent = false)
+            return
+        }
+
+        // Compute exact center of the tapped theme toggle button relative to rootFrame
+        val anchorLoc = IntArray(2)
+        val rootLoc = IntArray(2)
+        anchor.getLocationInWindow(anchorLoc)
+        rootFrame.getLocationInWindow(rootLoc)
+        val cx = (anchorLoc[0] - rootLoc[0]) + anchor.width / 2
+        val cy = (anchorLoc[1] - rootLoc[1]) + anchor.height / 2
+        val maxRadius = hypot(maxOf(cx, w - cx).toDouble(), maxOf(cy, h - cy).toDouble()).toFloat()
+
+        val savedScrollY = mainScroll.scrollY
+        val oldBitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        rootFrame.draw(Canvas(oldBitmap))
+
+        isDark = !isDark
+        prefs.edit().putBoolean("dark_mode", isDark).apply()
+
+        buildShell(animateContent = false, restoreScrollY = savedScrollY)
+
+        // Place old theme snapshot behind the new rootContainer, then circular-reveal the new theme from the button!
+        val snapshotView = ImageView(this).apply {
+            setImageBitmap(oldBitmap)
+            scaleType = ImageView.ScaleType.FIT_XY
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        }
+        rootFrame.addView(snapshotView, 0)
+
+        // Spin-in animation on the new sun/moon icon
+        themeToggleIcon.rotation = -140f
+        themeToggleIcon.scaleX = 0.65f
+        themeToggleIcon.scaleY = 0.65f
+        themeToggleIcon.animate()
+            .rotation(0f)
+            .scaleX(1f)
+            .scaleY(1f)
+            .setDuration(420L)
+            .setInterpolator(OvershootInterpolator(1.6f))
+            .start()
+
+        rootContainer.post {
+            try {
+                val reveal = ViewAnimationUtils.createCircularReveal(rootContainer, cx, cy, 0f, maxRadius).apply {
+                    duration = 420L
+                    interpolator = DecelerateInterpolator(1.3f)
+                    addListener(object : AnimatorListenerAdapter() {
+                        override fun onAnimationEnd(animation: Animator) {
+                            rootFrame.removeView(snapshotView)
+                            oldBitmap.recycle()
+                        }
+                        override fun onAnimationCancel(animation: Animator) {
+                            rootFrame.removeView(snapshotView)
+                            oldBitmap.recycle()
+                        }
+                    })
+                }
+                reveal.start()
+            } catch (_: Exception) {
+                rootFrame.removeView(snapshotView)
+                oldBitmap.recycle()
             }
         }
     }
@@ -276,18 +386,19 @@ class MainActivity : Activity() {
             .start()
     }
 
-    private fun buildShell() {
+    private fun buildShell(animateContent: Boolean = true, restoreScrollY: Int = 0) {
         window.statusBarColor = cBg()
         window.navigationBarColor = cBg()
         @Suppress("DEPRECATION")
         window.decorView.systemUiVisibility = if (isDark) 0 else View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
 
-        val frame = FrameLayout(this).apply {
+        rootFrame = FrameLayout(this).apply {
             setBackgroundColor(cBg())
         }
 
         rootContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
+            setBackgroundColor(cBg())
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT
@@ -397,27 +508,23 @@ class MainActivity : Activity() {
         bellWrap.addView(bellBadgeView)
         topBar.addView(bellWrap)
 
-        val avatarGrad = GradientDrawable(
-            GradientDrawable.Orientation.TL_BR,
-            intArrayOf(0xFF01875F.toInt(), 0xFF0F766E.toInt())
-        ).apply { cornerRadius = dp(18).toFloat() }
-        val accountBtn = TextView(this).apply {
-            text = "M"
-            setTextColor(Color.WHITE)
-            textSize = 14f
-            typeface = Typeface.DEFAULT_BOLD
-            gravity = Gravity.CENTER
-            background = avatarGrad
-            layoutParams = LinearLayout.LayoutParams(dp(34), dp(34)).apply {
-                marginStart = dp(6)
+        // Direct Dark / Light Theme Toggle Button (replaces M avatar — circular reveal transition on tap!)
+        val themeBtnWrap = FrameLayout(this).apply {
+            background = rippleRounded(cElevated(), 18, cBorder())
+            layoutParams = LinearLayout.LayoutParams(dp(36), dp(36)).apply {
+                marginStart = dp(4)
             }
-            setOnClickListener {
-                popBounce(this)
-                showAccountDialog()
-            }
+            setOnClickListener { toggleThemeAnimated(this) }
         }
-        attachPressSpring(accountBtn, 0.92f)
-        topBar.addView(accountBtn)
+        themeToggleIcon = ImageView(this).apply {
+            setImageResource(if (isDark) R.drawable.ic_sun else R.drawable.ic_moon)
+            setColorFilter(if (isDark) 0xFFFDE68A.toInt() else cText())
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            layoutParams = FrameLayout.LayoutParams(dp(19), dp(19), Gravity.CENTER)
+        }
+        themeBtnWrap.addView(themeToggleIcon)
+        attachPressSpring(themeBtnWrap, 0.90f)
+        topBar.addView(themeBtnWrap)
         rootContainer.addView(topBar)
 
         val subScroll = HorizontalScrollView(this).apply {
@@ -436,8 +543,8 @@ class MainActivity : Activity() {
             setBackgroundColor(cBorder())
         })
 
+        // Main Scrollable Store Content wrapped in native Pull-Down-to-Refresh
         mainScroll = ScrollView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
             isVerticalScrollBarEnabled = false
         }
         contentContainer = LinearLayout(this).apply {
@@ -445,7 +552,23 @@ class MainActivity : Activity() {
             setPadding(dp(14), dp(14), dp(14), dp(20))
         }
         mainScroll.addView(contentContainer)
-        rootContainer.addView(mainScroll)
+
+        pullToRefresh = PullToRefreshLayout(
+            context = this,
+            scrollView = mainScroll,
+            cardColor = cCard(),
+            borderColor = cBorder(),
+            accentColor = cPlayGreen()
+        ).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+            onRefresh = {
+                refreshAllReleases(force = true) {
+                    pullToRefresh.setRefreshing(false)
+                    Toast.makeText(this@MainActivity, "Releases refreshed", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+        rootContainer.addView(pullToRefresh)
 
         rootContainer.addView(View(this).apply {
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1))
@@ -458,7 +581,7 @@ class MainActivity : Activity() {
             setPadding(dp(8), dp(6), dp(8), dp(8))
         }
         rootContainer.addView(bottomNavContainer)
-        frame.addView(rootContainer)
+        rootFrame.addView(rootContainer)
 
         detailOverlay = FrameLayout(this).apply {
             visibility = View.GONE
@@ -550,13 +673,21 @@ class MainActivity : Activity() {
         detailScroll.addView(detailBody)
         detailCol.addView(detailScroll)
         detailOverlay.addView(detailCol)
-        frame.addView(detailOverlay)
+        rootFrame.addView(detailOverlay)
 
-        setContentView(frame)
+        setContentView(rootFrame)
         updateRealUpdateBadges()
         renderSubTabs()
         renderBottomNav(animatePill = false)
-        renderContent(animate = true)
+        renderContent(animate = animateContent)
+        if (restoreScrollY > 0) {
+            mainScroll.post { mainScroll.scrollTo(0, restoreScrollY) }
+        }
+        activeDetailApp?.let {
+            detailOverlay.visibility = View.VISIBLE
+            updateDetailWishlistIcon(it, animate = false)
+            renderDetailOverlay(it)
+        }
     }
 
     private fun clearSearch() {
@@ -645,7 +776,7 @@ class MainActivity : Activity() {
             val active = (id == primaryTab)
             val col = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
-                gravity = Gravity.CENTER
+                gravity = Gravity.CENTER_HORIZONTAL
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
                 setOnClickListener {
                     if (primaryTab != id) {
@@ -660,7 +791,9 @@ class MainActivity : Activity() {
             }
 
             val pillFrame = FrameLayout(this).apply {
-                layoutParams = LinearLayout.LayoutParams(dp(64), dp(32))
+                layoutParams = LinearLayout.LayoutParams(dp(64), dp(32)).apply {
+                    gravity = Gravity.CENTER_HORIZONTAL
+                }
             }
             if (active) {
                 val pillBg = View(this).apply {
@@ -700,12 +833,20 @@ class MainActivity : Activity() {
             }
             col.addView(pillFrame)
 
+            // Fixed: explicit WRAP_CONTENT + CENTER gravity so labels sit dead-center beneath each icon
             col.addView(TextView(this).apply {
                 text = label
                 textSize = 11.5f
                 typeface = if (active) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
                 setTextColor(if (active) cText() else cSubText())
+                gravity = Gravity.CENTER
                 setPadding(0, dp(3), 0, 0)
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    gravity = Gravity.CENTER_HORIZONTAL
+                }
             })
             bottomNavContainer.addView(col)
         }
@@ -1955,38 +2096,5 @@ class MainActivity : Activity() {
                 setPadding(0, dp(4), 0, 0)
             })
         }
-    }
-
-    private fun showAccountDialog() {
-        val layout = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(22), dp(14), dp(22), dp(8))
-        }
-        layout.addView(TextView(this).apply {
-            text = "Mohammad Momin  •  xcluice@gmail.com"
-            textSize = 13.5f
-            typeface = Typeface.DEFAULT_BOLD
-            setPadding(0, 0, 0, dp(6))
-        })
-        layout.addView(TextView(this).apply {
-            text = "Xcluice Play v1.2.0 · Direct signed APK distribution from GitHub Releases with zero sign-in or tokens required."
-            textSize = 12.5f
-            setPadding(0, 0, 0, dp(4))
-        })
-
-        AlertDialog.Builder(this)
-            .setTitle("Xcluice Play")
-            .setView(layout)
-            .setPositiveButton("Refresh Releases") { _, _ ->
-                refreshAllReleases(force = true)
-                Toast.makeText(this, "Refreshing latest releases...", Toast.LENGTH_SHORT).show()
-            }
-            .setNeutralButton(if (isDark) "Play Light Mode" else "OLED Dark Mode") { _, _ ->
-                isDark = !isDark
-                prefs.edit().putBoolean("dark_mode", isDark).apply()
-                buildShell()
-            }
-            .setNegativeButton("Close", null)
-            .show()
     }
 }

@@ -54,11 +54,10 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.2.0' }}
-          name: Xcluice Play ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.2.0' }}
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.3.0' }}
+          name: Xcluice Play ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.3.0' }}
           body: |
-            - Fixed fake updates: strict semver + exact installed release tag tracking (zero false positives on build-* tags)
-            - Removed GitHub Token requirement completely + bundled instant release snapshot including private repo releases (ComputeWars v5.0.0 & OppoCaller v1.1.0)
-            - Replaced every emoji with 14 crisp Material vector drawable icons
-            - Added full Play Store native animations: staggered card entrances, tactile press-scale springs, animated nav pill pop, smooth detail sheet transitions, bookmark pop-bounce, and in-place circular download ring animations
+            - Fixed bottom navigation label alignment so Games, Apps, and Manage sit dead-center beneath each icon
+            - Replaced profile avatar with a direct Sun/Moon dark-to-light theme toggle featuring a circular-reveal screen transition animation
+            - Added native pull-down-to-refresh with a floating circular Material spinner to refresh live GitHub Releases anytime
           files: XcluicePlay-release.apk
