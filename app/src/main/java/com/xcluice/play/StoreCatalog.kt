@@ -1,5 +1,6 @@
 package com.xcluice.play
 
+import android.content.Context
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.HttpURLConnection
@@ -19,7 +20,7 @@ data class StoreApp(
     val tags: List<String>,
     val iconRes: Int,
     val defaultScreenshots: List<String> = emptyList(),
-    val isPrivate: Boolean = false,
+    val isPublicRelease: Boolean = true,
     val featured: Boolean = false,
     val featuredBadge: String = "",
     val featuredHeadline: String = "",
@@ -74,7 +75,7 @@ object StoreCatalog {
             summary = "100% pure native Kotlin + OpenGL ES 2.0 3D low-poly AI-race strategy game with walkable golden campus and AGI Monolith.",
             tags = listOf("3D OpenGL ES", "Strategy", "Offline Audio"),
             iconRes = R.drawable.app_icon_computewars,
-            isPrivate = true,
+            isPublicRelease = false,
             featured = true,
             featuredBadge = "PURE NATIVE 3D ENGINE",
             featuredHeadline = "Build the AGI Monolith on Campus",
@@ -204,7 +205,7 @@ object StoreCatalog {
             summary = "Pure native Kotlin & Jetpack Compose dialer with ColorOS-style transitions, haptics, and A-Z rail.",
             tags = listOf("Dialer", "Contacts", "Haptics"),
             iconRes = R.drawable.app_icon_oppocaller,
-            isPrivate = true
+            isPublicRelease = false
         ),
         StoreApp(
             id = "blitz",
@@ -360,9 +361,42 @@ object StoreCatalog {
 
     fun getCached(appId: String): LiveReleaseInfo? = synchronized(cache) { cache[appId] }
 
+    fun preloadBundledSnapshot(context: Context) {
+        try {
+            val raw = context.assets.open("catalog_releases.json").bufferedReader().use { it.readText() }
+            val root = JSONObject(raw)
+            synchronized(cache) {
+                for (app in APPS) {
+                    if (cache.containsKey(app.id)) continue
+                    val obj = root.optJSONObject(app.id) ?: continue
+                    val shots = ArrayList<String>()
+                    val sArr = obj.optJSONArray("screenshotUrls")
+                    if (sArr != null) {
+                        for (i in 0 until sArr.length()) {
+                            val u = sArr.optString(i, "")
+                            if (u.isNotBlank()) shots.add(u)
+                        }
+                    }
+                    if (shots.isEmpty()) shots.addAll(app.defaultScreenshots)
+                    cache[app.id] = LiveReleaseInfo(
+                        versionTag = obj.optString("versionTag", "v1.0.0"),
+                        releaseName = obj.optString("releaseName", app.name),
+                        whatsNew = obj.optString("whatsNew", "Signed release build published on GitHub Releases."),
+                        apkDownloadUrl = obj.optString("apkDownloadUrl", "").ifBlank { null },
+                        apkFileName = obj.optString("apkFileName", "").ifBlank { null },
+                        apkSizeBytes = obj.optLong("apkSizeBytes", 0L),
+                        publishedAt = obj.optString("publishedAt", ""),
+                        screenshotUrls = shots,
+                        releasePageUrl = obj.optString("releasePageUrl", "https://github.com/${app.repoOwner}/${app.repoName}/releases/latest")
+                    )
+                }
+            }
+        } catch (_: Exception) {
+        }
+    }
+
     fun fetchReleaseAsync(
         app: StoreApp,
-        githubToken: String?,
         forceRefresh: Boolean = false,
         onResult: (LiveReleaseInfo) -> Unit
     ) {
@@ -372,38 +406,48 @@ object StoreCatalog {
                 return
             }
         }
-        executor.execute {
-            val info = fetchReleaseBlocking(app, githubToken)
+        if (!app.isPublicRelease) {
+            getCached(app.id)?.let {
+                onResult(it)
+                return
+            }
+            val info = LiveReleaseInfo(
+                versionTag = "Release",
+                releaseName = app.name,
+                whatsNew = "Signed release available on GitHub Releases.",
+                apkDownloadUrl = null,
+                apkFileName = null,
+                apkSizeBytes = 0L,
+                publishedAt = "",
+                screenshotUrls = app.defaultScreenshots,
+                releasePageUrl = "https://github.com/${app.repoOwner}/${app.repoName}/releases/latest"
+            )
             synchronized(cache) { cache[app.id] = info }
             onResult(info)
+            return
+        }
+        executor.execute {
+            val info = fetchReleaseBlocking(app)
+            if (info != null) {
+                synchronized(cache) { cache[app.id] = info }
+                onResult(info)
+            } else {
+                getCached(app.id)?.let { onResult(it) }
+            }
         }
     }
 
-    private fun fetchReleaseBlocking(app: StoreApp, githubToken: String?): LiveReleaseInfo {
+    private fun fetchReleaseBlocking(app: StoreApp): LiveReleaseInfo? {
         val releasePage = "https://github.com/${app.repoOwner}/${app.repoName}/releases/latest"
         try {
             val apiUrl = "https://api.github.com/repos/${app.repoOwner}/${app.repoName}/releases/latest"
-            val conn = openGitHubConnection(apiUrl, githubToken)
+            val conn = openGitHubConnection(apiUrl)
             val code = conn.responseCode
-            if (code == 404 && app.isPrivate && githubToken.isNullOrBlank()) {
-                return LiveReleaseInfo(
-                    versionTag = "Private",
-                    releaseName = app.name,
-                    whatsNew = "Add a GitHub Token in Settings (M avatar) to fetch real releases, What's New notes, and APKs from private Xcluice repos.",
-                    apkDownloadUrl = null,
-                    apkFileName = null,
-                    apkSizeBytes = 0L,
-                    publishedAt = "",
-                    screenshotUrls = app.defaultScreenshots,
-                    releasePageUrl = releasePage,
-                    error = "Private repo — token needed"
-                )
-            }
             if (code !in 200..299) {
-                return LiveReleaseInfo(
+                return getCached(app.id) ?: LiveReleaseInfo(
                     versionTag = "Unavailable",
                     releaseName = app.name,
-                    whatsNew = "Could not load release notes (HTTP $code).",
+                    whatsNew = "Release notes will load when GitHub Releases is reachable.",
                     apkDownloadUrl = null,
                     apkFileName = null,
                     apkSizeBytes = 0L,
@@ -449,16 +493,6 @@ object StoreCatalog {
                 if (!screenshots.contains(url)) screenshots.add(url)
             }
 
-            if (screenshots.size < 5) {
-                fetchFolderImages("https://api.github.com/repos/${app.repoOwner}/${app.repoName}/contents/screenshots", githubToken)
-                    .forEach { if (!screenshots.contains(it)) screenshots.add(it) }
-            }
-
-            if (screenshots.size < 5) {
-                fetchFolderImages("https://api.github.com/repos/Xcluice/XcluicePlay/contents/screenshots/${app.id}", githubToken)
-                    .forEach { if (!screenshots.contains(it)) screenshots.add(it) }
-            }
-
             if (screenshots.isEmpty()) {
                 screenshots.addAll(app.defaultScreenshots)
             }
@@ -474,52 +508,18 @@ object StoreCatalog {
                 screenshotUrls = screenshots.take(6),
                 releasePageUrl = json.optString("html_url", releasePage)
             )
-        } catch (e: Exception) {
-            return LiveReleaseInfo(
-                versionTag = "Offline",
-                releaseName = app.name,
-                whatsNew = "Check your internet connection and tap to retry.",
-                apkDownloadUrl = null,
-                apkFileName = null,
-                apkSizeBytes = 0L,
-                publishedAt = "",
-                screenshotUrls = app.defaultScreenshots,
-                releasePageUrl = releasePage,
-                error = e.message ?: "Network error"
-            )
-        }
-    }
-
-    private fun fetchFolderImages(apiUrl: String, githubToken: String?): List<String> {
-        val result = ArrayList<String>()
-        try {
-            val conn = openGitHubConnection(apiUrl, githubToken)
-            if (conn.responseCode in 200..299) {
-                val arr = JSONArray(conn.inputStream.bufferedReader().use { it.readText() })
-                for (i in 0 until arr.length()) {
-                    val item = arr.getJSONObject(i)
-                    val name = item.optString("name", "")
-                    val dl = item.optString("download_url", "")
-                    if (dl.isNotBlank() && (name.endsWith(".png", true) || name.endsWith(".jpg", true) || name.endsWith(".jpeg", true) || name.endsWith(".webp", true))) {
-                        result.add(dl)
-                    }
-                }
-            }
         } catch (_: Exception) {
+            return getCached(app.id)
         }
-        return result
     }
 
-    fun openGitHubConnection(urlStr: String, githubToken: String?): HttpURLConnection {
+    fun openGitHubConnection(urlStr: String): HttpURLConnection {
         return (URL(urlStr).openConnection() as HttpURLConnection).apply {
-            connectTimeout = 12000
-            readTimeout = 15000
+            connectTimeout = 10000
+            readTimeout = 12000
             instanceFollowRedirects = true
             setRequestProperty("Accept", "application/vnd.github+json")
-            setRequestProperty("User-Agent", "XcluicePlay-Android/1.1")
-            if (!githubToken.isNullOrBlank()) {
-                setRequestProperty("Authorization", "Bearer ${githubToken.trim()}")
-            }
+            setRequestProperty("User-Agent", "XcluicePlay-Android/1.2")
         }
     }
 

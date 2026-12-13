@@ -14,6 +14,8 @@ import java.io.FileInputStream
 object ApkInstaller {
 
     private const val PREF_PKG_MAP = "xcluice_pkg_map"
+    private const val PREF_INSTALLED_TAGS = "xcluice_installed_tags"
+    private val STRICT_SEMVER = Regex("^[vV]?\\d+\\.\\d+(?:\\.\\d+){0,2}$")
 
     fun canInstallPackages(context: Context): Boolean {
         return context.packageManager.canRequestPackageInstalls()
@@ -29,6 +31,7 @@ object ApkInstaller {
 
     fun rememberPackageMapping(context: Context, appId: String, apkFile: File) {
         try {
+            @Suppress("DEPRECATION")
             val archiveInfo = context.packageManager.getPackageArchiveInfo(apkFile.absolutePath, 0)
             val pkgName = archiveInfo?.packageName
             if (!pkgName.isNullOrBlank()) {
@@ -39,6 +42,19 @@ object ApkInstaller {
             }
         } catch (_: Exception) {
         }
+    }
+
+    fun recordInstalledReleaseTag(context: Context, appId: String, versionTag: String?) {
+        if (versionTag.isNullOrBlank()) return
+        context.getSharedPreferences(PREF_INSTALLED_TAGS, Context.MODE_PRIVATE)
+            .edit()
+            .putString(appId, versionTag.trim())
+            .apply()
+    }
+
+    fun getRecordedReleaseTag(context: Context, appId: String): String? {
+        return context.getSharedPreferences(PREF_INSTALLED_TAGS, Context.MODE_PRIVATE)
+            .getString(appId, null)
     }
 
     fun resolveInstalledPackage(context: Context, app: StoreApp): String? {
@@ -63,10 +79,33 @@ object ApkInstaller {
         }
     }
 
-    fun isUpdateAvailable(installedVersion: String?, latestTag: String?): Boolean {
-        if (installedVersion.isNullOrBlank() || latestTag.isNullOrBlank()) return false
-        val a = normalizeVersion(installedVersion)
-        val b = normalizeVersion(latestTag)
+    fun isUpdateAvailable(
+        context: Context,
+        appId: String,
+        installedVersion: String?,
+        latestTag: String?,
+        apkDownloadUrl: String?
+    ): Boolean {
+        if (installedVersion.isNullOrBlank() || latestTag.isNullOrBlank() || apkDownloadUrl.isNullOrBlank()) {
+            return false
+        }
+        val tag = latestTag.trim()
+        if (tag.equals("Offline", true) || tag.equals("Unavailable", true) || tag.equals("Pending", true)) {
+            return false
+        }
+
+        val recordedTag = getRecordedReleaseTag(context, appId)
+        if (!recordedTag.isNullOrBlank()) {
+            return !recordedTag.equals(tag, ignoreCase = true)
+        }
+
+        val inst = installedVersion.trim()
+        if (!STRICT_SEMVER.matches(inst) || !STRICT_SEMVER.matches(tag)) {
+            return false
+        }
+
+        val a = parseStrictSemver(inst)
+        val b = parseStrictSemver(tag)
         if (a.isEmpty() || b.isEmpty()) return false
         val maxLen = maxOf(a.size, b.size)
         for (i in 0 until maxLen) {
@@ -78,11 +117,10 @@ object ApkInstaller {
         return false
     }
 
-    private fun normalizeVersion(raw: String): List<Int> {
-        val cleaned = raw.trim().removePrefix("v").removePrefix("V")
-        return cleaned.split(".", "-", "_").mapNotNull { part ->
-            part.takeWhile { it.isDigit() }.toIntOrNull()
-        }
+    private fun parseStrictSemver(raw: String): List<Int> {
+        return raw.removePrefix("v").removePrefix("V")
+            .split(".")
+            .mapNotNull { it.toIntOrNull() }
     }
 
     private fun isPackageInstalled(context: Context, pkg: String): Boolean {
@@ -108,7 +146,7 @@ object ApkInstaller {
         context.startActivity(intent)
     }
 
-    fun installApkInApp(context: Context, appId: String, apkFile: File): Result<Unit> {
+    fun installApkInApp(context: Context, appId: String, apkFile: File, versionTag: String? = null): Result<Unit> {
         return try {
             rememberPackageMapping(context, appId, apkFile)
             val installer = context.packageManager.packageInstaller
@@ -132,6 +170,9 @@ object ApkInstaller {
 
             val callbackIntent = Intent(context, InstallResultReceiver::class.java).apply {
                 putExtra(InstallResultReceiver.EXTRA_APP_ID, appId)
+                if (!versionTag.isNullOrBlank()) {
+                    putExtra(InstallResultReceiver.EXTRA_VERSION_TAG, versionTag)
+                }
             }
             val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE

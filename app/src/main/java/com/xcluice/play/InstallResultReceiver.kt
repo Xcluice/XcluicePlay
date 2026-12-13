@@ -11,11 +11,13 @@ class InstallResultReceiver : BroadcastReceiver() {
 
     companion object {
         const val EXTRA_APP_ID = "extra_app_id"
+        const val EXTRA_VERSION_TAG = "extra_version_tag"
         var onInstallEvent: ((appId: String, success: Boolean, message: String) -> Unit)? = null
     }
 
     override fun onReceive(context: Context, intent: Intent) {
         val appId = intent.getStringExtra(EXTRA_APP_ID) ?: ""
+        val versionTag = intent.getStringExtra(EXTRA_VERSION_TAG)
         val status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE)
         val message = intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE) ?: ""
 
@@ -33,6 +35,9 @@ class InstallResultReceiver : BroadcastReceiver() {
                 }
             }
             PackageInstaller.STATUS_SUCCESS -> {
+                if (appId.isNotBlank() && !versionTag.isNullOrBlank()) {
+                    ApkInstaller.recordInstalledReleaseTag(context, appId, versionTag)
+                }
                 DownloadManagerEngine.markInstallFinished(appId)
                 onInstallEvent?.invoke(appId, true, "Installed successfully")
                 Toast.makeText(context, "Installed successfully", Toast.LENGTH_SHORT).show()

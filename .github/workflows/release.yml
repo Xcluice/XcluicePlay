@@ -16,8 +16,12 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Sync Real App Icons from All Xcluice Repos
-        run: python3 scripts/sync_real_icons.py
+      - name: Sync Real App Icons & Live Release Snapshot
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 scripts/sync_real_icons.py
+          python3 scripts/sync_real_catalog.py
 
       - name: Setup JDK 17
         uses: actions/setup-java@v4
@@ -50,11 +54,11 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.1.0' }}
-          name: Xcluice Play ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.1.0' }}
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.2.0' }}
+          name: Xcluice Play ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.2.0' }}
           body: |
-            - Exact 1:1 native Play Store UI recreation (zero WebView): Spotlight Releases hero carousel, horizontal squircle icon shelf, Top Charts with category chips, Play Protect Manage dashboard, Wishlist, and full App Detail sheet
-            - Real bundled launcher icons for all 22 Xcluice Android apps + monochrome Play adaptive icon
-            - Real HTTP Range pause, resume, and cancel APK downloads + Android PackageInstaller
-            - Real PackageManager installed/version detection and live GitHub Releases What's New notes & screenshots
+            - Fixed fake updates: strict semver + exact installed release tag tracking (zero false positives on build-* tags)
+            - Removed GitHub Token requirement completely + bundled instant release snapshot including private repo releases (ComputeWars v5.0.0 & OppoCaller v1.1.0)
+            - Replaced every emoji with 14 crisp Material vector drawable icons
+            - Added full Play Store native animations: staggered card entrances, tactile press-scale springs, animated nav pill pop, smooth detail sheet transitions, bookmark pop-bounce, and in-place circular download ring animations
           files: XcluicePlay-release.apk

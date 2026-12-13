@@ -22,11 +22,13 @@ object SelfUpdater {
         iconRes = R.drawable.ic_play_monochrome
     )
 
-    fun checkForSelfUpdate(context: Context, githubToken: String?) {
+    fun checkForSelfUpdate(context: Context) {
         val currentVersion = ApkInstaller.getInstalledVersionName(context, context.packageName) ?: return
-        StoreCatalog.fetchReleaseAsync(SELF_APP, githubToken, forceRefresh = true) { info ->
+        StoreCatalog.fetchReleaseAsync(SELF_APP, forceRefresh = true) { info ->
             if (info.apkDownloadUrl.isNullOrBlank()) return@fetchReleaseAsync
-            if (!ApkInstaller.isUpdateAvailable(currentVersion, info.versionTag)) return@fetchReleaseAsync
+            if (!ApkInstaller.isUpdateAvailable(context, SELF_APP.id, currentVersion, info.versionTag, info.apkDownloadUrl)) {
+                return@fetchReleaseAsync
+            }
 
             Handler(Looper.getMainLooper()).post {
                 AlertDialog.Builder(context)
@@ -42,10 +44,9 @@ object SelfUpdater {
                             DownloadManagerEngine.startOrResume(
                                 context = context,
                                 appId = SELF_APP.id,
-                                downloadUrl = info.apkDownloadUrl,
-                                githubToken = githubToken
+                                downloadUrl = info.apkDownloadUrl
                             ) { apkFile ->
-                                ApkInstaller.installApkInApp(context, SELF_APP.id, apkFile)
+                                ApkInstaller.installApkInApp(context, SELF_APP.id, apkFile, info.versionTag)
                             }
                         }
                     }

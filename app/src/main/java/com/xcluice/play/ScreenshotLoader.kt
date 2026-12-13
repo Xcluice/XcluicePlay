@@ -15,7 +15,7 @@ object ScreenshotLoader {
     private val executor = Executors.newFixedThreadPool(3)
     private val mainHandler = Handler(Looper.getMainLooper())
 
-    fun load(url: String, target: ImageView, githubToken: String?) {
+    fun load(url: String, target: ImageView) {
         cache.get(url)?.let {
             target.setImageBitmap(it)
             return
@@ -27,10 +27,7 @@ object ScreenshotLoader {
                     connectTimeout = 10000
                     readTimeout = 12000
                     instanceFollowRedirects = true
-                    setRequestProperty("User-Agent", "XcluicePlay-Android/1.0")
-                    if (!githubToken.isNullOrBlank() && url.contains("github")) {
-                        setRequestProperty("Authorization", "Bearer ${githubToken.trim()}")
-                    }
+                    setRequestProperty("User-Agent", "XcluicePlay-Android/1.2")
                 }
                 if (conn.responseCode in 200..299) {
                     val bmp = conn.inputStream.use { BitmapFactory.decodeStream(it) }

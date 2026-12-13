@@ -60,7 +60,6 @@ object DownloadManagerEngine {
         context: Context,
         appId: String,
         downloadUrl: String,
-        githubToken: String?,
         onDownloadedReadyToInstall: (File) -> Unit
     ) {
         val current = getState(appId)
@@ -87,7 +86,7 @@ object DownloadManagerEngine {
         executor.execute {
             try {
                 val existingBytes = if (partFile.exists()) partFile.length() else 0L
-                val conn = openDownloadConnection(downloadUrl, existingBytes, githubToken)
+                val conn = openDownloadConnection(downloadUrl, existingBytes)
                 val code = conn.responseCode
 
                 if (code == 416) {
@@ -237,7 +236,7 @@ object DownloadManagerEngine {
         updateState(DownloadProgressState(appId, DownloadPhase.IDLE))
     }
 
-    private fun openDownloadConnection(urlStr: String, rangeStart: Long, githubToken: String?): HttpURLConnection {
+    private fun openDownloadConnection(urlStr: String, rangeStart: Long): HttpURLConnection {
         var currentUrl = urlStr
         var redirects = 0
         while (redirects < 6) {
@@ -245,12 +244,9 @@ object DownloadManagerEngine {
                 connectTimeout = 15000
                 readTimeout = 20000
                 instanceFollowRedirects = false
-                setRequestProperty("User-Agent", "XcluicePlay-Android/1.0")
+                setRequestProperty("User-Agent", "XcluicePlay-Android/1.2")
                 if (rangeStart > 0L) {
                     setRequestProperty("Range", "bytes=$rangeStart-")
-                }
-                if (!githubToken.isNullOrBlank() && currentUrl.contains("github.com")) {
-                    setRequestProperty("Authorization", "Bearer ${githubToken.trim()}")
                 }
             }
             val code = conn.responseCode
