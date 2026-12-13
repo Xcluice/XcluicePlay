@@ -9,6 +9,8 @@ import android.app.Dialog
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
+import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -24,6 +26,10 @@ import android.view.Window
 import android.view.WindowManager
 import android.view.animation.DecelerateInterpolator
 import android.view.animation.OvershootInterpolator
+import android.webkit.CookieManager
+import android.webkit.WebResourceRequest
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
@@ -45,11 +51,12 @@ data class StudioTaskStep(
 )
 
 /**
- * Full-screen Gemini Agent Task Workspace (inspired by OpenCode Web & Claude Code UI):
- * - Animated slide-out sidebar drawer for Past Chats (persisted locally)
- * - Autonomous Gemini Task runner (runs any coding/planning/app task + live animated task checklist,
- *   auto-builds signed APKs when Kotlin code is produced, and auto-fixes compiler errors)
- * - Smooth native animations in every part + crisp Lucide-style vector icons (zero unicode)
+ * Full-screen Google Gemini Tasks (formerly Spark) + Neon workspace:
+ * - Default mode: Runs Google's real Gemini Tasks agent (https://gemini.google.com/tasks)
+ *   with automatic Neon model selection inside our full-screen animated Studio frame
+ * - Direct API mode (when Gemini API key is set): Pure-native UI + Cloud APK builder using gemini-4-neon
+ * - Animated slide-out Past Chats & Tasks sidebar drawer
+ * - Crisp Lucide-style vector icons via StudioIcons (zero unicode) & smooth native animations everywhere
  */
 object StudioTabController {
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -79,6 +86,8 @@ object StudioTabController {
     private var mainWorkspace: LinearLayout? = null
     private var dialogScroll: ScrollView? = null
     private var activeStreamTextView: TextView? = null
+    private var tasksWebView: WebView? = null
+    private var currentTasksUrl: String = StudioGeminiClient.GEMINI_TASKS_URL
     private var lastAnimatedMsgIndex = -1
     private var autoOpenedOnce = false
 
@@ -142,6 +151,12 @@ object StudioTabController {
         }
     }
 
+    private fun isGoogleHost(host: String): Boolean {
+        return host.endsWith("google.com") || host.endsWith("gstatic.com") ||
+            host.endsWith("googleusercontent.com") || host.endsWith("googleapis.com") ||
+            host.endsWith("gemini.google")
+    }
+
     fun render(
         activity: Activity,
         container: LinearLayout,
@@ -186,7 +201,7 @@ object StudioTabController {
             gravity = Gravity.CENTER
             background = box(cCoral, 12)
             layoutParams = LinearLayout.LayoutParams(dp(40), dp(40)).apply { marginEnd = dp(12) }
-            addView(StudioIcons.view(activity, StudioIcons.Kind.TERMINAL, 20, Color.WHITE))
+            addView(StudioIcons.view(activity, StudioIcons.Kind.SPARKLE, 20, Color.WHITE))
         }
         badgeRow.addView(iconBadge)
 
@@ -195,22 +210,22 @@ object StudioTabController {
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
         titleCol.addView(TextView(activity).apply {
-            text = "Xcluice Studio"
+            text = "Gemini Tasks · Neon"
             setTextColor(cText)
             textSize = 17f
             typeface = Typeface.DEFAULT_BOLD
         })
         titleCol.addView(TextView(activity).apply {
-            val statusStr = if (StudioGeminiClient.isSignedIn(activity)) "Gemini Ready" else "Sign in required"
-            text = if (savedCount > 0) "$statusStr · $savedCount past tasks" else statusStr
-            setTextColor(if (StudioGeminiClient.isSignedIn(activity)) cGreen else cMuted)
+            val base = StudioGeminiClient.getEngineLabel(activity)
+            text = if (savedCount > 0) "$base · $savedCount saved" else base
+            setTextColor(cGreen)
             textSize = 12.5f
         })
         badgeRow.addView(titleCol)
         card.addView(badgeRow)
 
         card.addView(TextView(activity).apply {
-            text = "Full-screen Gemini agent workspace with past chats sidebar, multi-step tasks, and automatic cloud APK builds."
+            text = "Full-screen Google Gemini Tasks agent (formerly Spark) running on Gemini 4 Neon with a past chats sidebar."
             setTextColor(cMuted)
             textSize = 13.5f
             setPadding(0, dp(12), 0, dp(16))
@@ -221,9 +236,9 @@ object StudioTabController {
             gravity = Gravity.CENTER
             background = box(cCoral, 14)
             setPadding(dp(16), dp(13), dp(16), dp(13))
-            addView(StudioIcons.view(activity, StudioIcons.Kind.SPARKLE, 16, Color.WHITE))
+            addView(StudioIcons.view(activity, StudioIcons.Kind.TERMINAL, 16, Color.WHITE))
             addView(TextView(activity).apply {
-                text = "Open Studio Workspace"
+                text = "Open Gemini Tasks Studio"
                 setTextColor(Color.WHITE)
                 textSize = 14f
                 typeface = Typeface.DEFAULT_BOLD
@@ -286,6 +301,11 @@ object StudioTabController {
         sidebarOpen = false
 
         dialog.setOnDismissListener {
+            try {
+                tasksWebView?.destroy()
+            } catch (_: Exception) {
+            }
+            tasksWebView = null
             fullScreenDialog = null
             dialogFrame = null
             mainWorkspace = null
@@ -365,7 +385,6 @@ object StudioTabController {
             setPadding(dp(14), dp(14), dp(14), dp(16))
         }
 
-        // Drawer header
         val dHeader = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -391,7 +410,6 @@ object StudioTabController {
         dHeader.addView(closeDrawerBtn)
         drawer.addView(dHeader)
 
-        // New Task button
         val newTaskBtn = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
@@ -413,12 +431,16 @@ object StudioTabController {
             setOnClickListener {
                 startNewSession(activity)
                 toggleSidebar(activity, isDark, false, onPublished)
-                refreshFullScreen(activity, isDark, onPublished)
+                if (!StudioGeminiClient.isUsingDirectApi(activity)) {
+                    currentTasksUrl = StudioGeminiClient.GEMINI_TASKS_URL
+                    tasksWebView?.loadUrl(currentTasksUrl)
+                } else {
+                    refreshFullScreen(activity, isDark, onPublished)
+                }
             }
         }
         drawer.addView(newTaskBtn)
 
-        // Past sessions list
         val listScroll = ScrollView(activity).apply {
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
             isVerticalScrollBarEnabled = false
@@ -428,14 +450,14 @@ object StudioTabController {
 
         if (saved.isEmpty()) {
             listCol.addView(TextView(activity).apply {
-                text = "No past chats yet.\nStart a Gemini task and it will be saved here automatically."
+                text = "No past tasks yet.\nStart a Gemini Task and it will appear here automatically."
                 setTextColor(cMuted)
                 textSize = 12.5f
                 setPadding(dp(4), dp(16), dp(4), dp(16))
             })
         } else {
             saved.forEachIndexed { idx, s ->
-                val isCurrent = s.id == currentSessionId
+                val isCurrent = s.id == currentSessionId || (s.meta.cid.startsWith("https://") && s.meta.cid == currentTasksUrl)
                 val item = LinearLayout(activity).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
@@ -447,7 +469,12 @@ object StudioTabController {
                     ).apply { bottomMargin = dp(6) }
 
                     val hasApk = !s.apkDownloadUrl.isNullOrBlank()
-                    val icoKind = if (hasApk || !s.latestCode.isNullOrBlank()) StudioIcons.Kind.TERMINAL else StudioIcons.Kind.MESSAGE
+                    val isWebTask = s.meta.cid.startsWith("https://")
+                    val icoKind = when {
+                        hasApk || !s.latestCode.isNullOrBlank() -> StudioIcons.Kind.TERMINAL
+                        isWebTask -> StudioIcons.Kind.SPARKLE
+                        else -> StudioIcons.Kind.MESSAGE
+                    }
                     addView(StudioIcons.view(activity, icoKind, 15, if (hasApk) cGreen else if (isCurrent) cCoral else cMuted))
 
                     val metaCol = LinearLayout(activity).apply {
@@ -464,7 +491,11 @@ object StudioTabController {
                     })
                     metaCol.addView(TextView(activity).apply {
                         val timeStr = StudioSessionStore.formatRelativeTime(s.updatedAt)
-                        val tag = if (hasApk) "APK ready" else "${s.messages.size} msgs"
+                        val tag = when {
+                            hasApk -> "APK ready"
+                            isWebTask -> "Gemini Task"
+                            else -> "${s.messages.size} msgs"
+                        }
                         text = "$tag · $timeStr"
                         setTextColor(if (hasApk) cGreen else cMuted)
                         textSize = 11f
@@ -482,7 +513,6 @@ object StudioTabController {
                             toggleSidebar(activity, isDark, false, onPublished)
                             mainHandler.postDelayed({
                                 toggleSidebar(activity, isDark, true, onPublished)
-                                refreshFullScreen(activity, isDark, onPublished)
                             }, 210L)
                         }
                     }
@@ -490,9 +520,15 @@ object StudioTabController {
 
                     attachSpringPress(this)
                     setOnClickListener {
-                        loadSavedSession(s)
                         toggleSidebar(activity, isDark, false, onPublished)
-                        refreshFullScreen(activity, isDark, onPublished)
+                        if (s.meta.cid.startsWith("https://") && !StudioGeminiClient.isUsingDirectApi(activity)) {
+                            currentSessionId = s.id
+                            currentTasksUrl = s.meta.cid
+                            tasksWebView?.loadUrl(currentTasksUrl)
+                        } else {
+                            loadSavedSession(s)
+                            refreshFullScreen(activity, isDark, onPublished)
+                        }
                     }
                 }
                 animateSlideFadeIn(item, idx * 25L, 8f)
@@ -502,7 +538,6 @@ object StudioTabController {
         listScroll.addView(listCol)
         drawer.addView(listScroll)
 
-        // Drawer footer: Back to Xcluice Play Store
         val exitBtn = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -536,6 +571,28 @@ object StudioTabController {
         scrim.animate().alpha(1f).setDuration(200L).start()
         drawer.animate().translationX(0f).setDuration(240L)
             .setInterpolator(DecelerateInterpolator(2.2f)).start()
+    }
+
+    private fun saveWebTaskToHistory(context: Context, url: String, pageTitle: String?) {
+        if (!url.contains("gemini.google.com/")) return
+        val cleanUrl = url.substringBefore("#")
+        if (cleanUrl == StudioGeminiClient.GEMINI_TASKS_URL || cleanUrl.endsWith("/app") || cleanUrl.endsWith("/tasks/")) return
+        val slug = cleanUrl.substringAfterLast("/").take(12)
+        if (slug.isBlank()) return
+        val title = pageTitle?.replace(" - Google Gemini", "")?.replace("Google Gemini", "")?.trim()
+            .takeIf { !it.isNullOrBlank() } ?: "Gemini Task $slug"
+        StudioSessionStore.upsert(
+            context,
+            StudioSavedSession(
+                id = "web_$slug",
+                title = title.take(44),
+                appName = appName,
+                accentColor = accentColor,
+                updatedAt = System.currentTimeMillis(),
+                messages = emptyList(),
+                meta = StudioGeminiMeta(cid = cleanUrl)
+            )
+        )
     }
 
     private fun saveCurrentSession(context: Context) {
@@ -606,6 +663,7 @@ object StudioTabController {
         StudioGeminiClient.resetSession(activity)
     }
 
+    @SuppressLint("SetJavaScriptEnabled")
     private fun rebuildFullScreen(activity: Activity, isDark: Boolean, onPublished: () -> Unit) {
         val root = mainWorkspace ?: return
         root.removeAllViews()
@@ -639,23 +697,21 @@ object StudioTabController {
                 if (stroke != null) setStroke(dp(1), stroke)
             }
 
-        val signedIn = StudioGeminiClient.isSignedIn(activity)
-        val pkg = StudioCloudBuilder.slugPackage(appName)
-        val slug = pkg.substringAfterLast('.')
+        val useDirectApi = StudioGeminiClient.isUsingDirectApi(activity)
 
-        // 1. PINNED TOP BAR (Sidebar + Project + Connect + New + Settings)
+        // 1. PINNED COMPACT TOP BAR (Sidebar + Gemini Tasks / Neon + New Task + Settings)
         val topBar = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setBackgroundColor(cBg)
-            setPadding(dp(12), dp(10), dp(12), dp(10))
+            setPadding(dp(12), dp(8), dp(12), dp(8))
         }
 
         val sidebarBtn = LinearLayout(activity).apply {
             gravity = Gravity.CENTER
             background = box(cSurface, 10, cBorder)
-            layoutParams = LinearLayout.LayoutParams(dp(36), dp(36)).apply { marginEnd = dp(10) }
-            addView(StudioIcons.view(activity, StudioIcons.Kind.SIDEBAR, 17, cText))
+            layoutParams = LinearLayout.LayoutParams(dp(34), dp(34)).apply { marginEnd = dp(10) }
+            addView(StudioIcons.view(activity, StudioIcons.Kind.SIDEBAR, 16, cText))
             attachSpringPress(this)
             setOnClickListener { toggleSidebar(activity, isDark, true, onPublished) }
         }
@@ -680,7 +736,7 @@ object StudioTabController {
         })
         projectCol.addView(titleRow)
         projectCol.addView(TextView(activity).apply {
-            text = "studio/$slug"
+            text = if (useDirectApi) "gemini-4-neon · direct api" else "gemini 4 neon · agent"
             setTextColor(cMuted)
             textSize = 11f
             typeface = Typeface.MONOSPACE
@@ -688,36 +744,28 @@ object StudioTabController {
         })
         topBar.addView(projectCol)
 
-        val connPill = LinearLayout(activity).apply {
+        // Neon model badge pill
+        val neonPill = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            background = box(cSurface, 14, if (signedIn) cBorder else cCoral)
-            setPadding(dp(10), dp(6), dp(10), dp(6))
+            background = box(cSurface, 14, cBorder)
+            setPadding(dp(9), dp(5), dp(9), dp(5))
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply { marginEnd = dp(6) }
-            val dot = View(activity).apply {
-                background = circle(if (signedIn) cGreen else cCoral)
-                layoutParams = LinearLayout.LayoutParams(dp(7), dp(7)).apply { marginEnd = dp(6) }
-            }
-            if (!signedIn) startPulseAnim(dot)
-            addView(dot)
+            addView(View(activity).apply {
+                background = circle(cGreen)
+                layoutParams = LinearLayout.LayoutParams(dp(6), dp(6)).apply { marginEnd = dp(5) }
+            })
             addView(TextView(activity).apply {
-                text = if (signedIn) "Gemini" else "Connect"
-                setTextColor(if (signedIn) cText else cCoral)
+                text = "Neon"
+                setTextColor(cText)
                 textSize = 11.5f
                 typeface = Typeface.DEFAULT_BOLD
             })
-            attachSpringPress(this)
-            setOnClickListener {
-                StudioGeminiClient.showGoogleSignInDialog(activity, isDark) {
-                    Toast.makeText(activity, "Google Gemini connected", Toast.LENGTH_SHORT).show()
-                    refreshFullScreen(activity, isDark, onPublished)
-                }
-            }
         }
-        topBar.addView(connPill)
+        topBar.addView(neonPill)
 
         val newBtn = LinearLayout(activity).apply {
             gravity = Gravity.CENTER
@@ -727,7 +775,12 @@ object StudioTabController {
             attachSpringPress(this)
             setOnClickListener {
                 startNewSession(activity)
-                refreshFullScreen(activity, isDark, onPublished)
+                if (!useDirectApi) {
+                    currentTasksUrl = StudioGeminiClient.GEMINI_TASKS_URL
+                    tasksWebView?.loadUrl(currentTasksUrl)
+                } else {
+                    refreshFullScreen(activity, isDark, onPublished)
+                }
             }
         }
         topBar.addView(newBtn)
@@ -750,7 +803,147 @@ object StudioTabController {
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1))
         })
 
-        // 2. FULL-HEIGHT SCROLLABLE AGENT STREAM
+        // ============================================================
+        // MODE A (DEFAULT): REAL GOOGLE GEMINI TASKS (SPARK) + AUTO NEON
+        // ============================================================
+        if (!useDirectApi) {
+            val webHost = FrameLayout(activity).apply {
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+                setBackgroundColor(cBg)
+            }
+
+            // Animated thin loading bar
+            val loadTrack = FrameLayout(activity).apply {
+                layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(2.5f.toInt().coerceAtLeast(2)))
+                setBackgroundColor(Color.TRANSPARENT)
+            }
+            val loadBar = View(activity).apply {
+                setBackgroundColor(cCoral)
+                layoutParams = FrameLayout.LayoutParams(dp(120), ViewGroup.LayoutParams.MATCH_PARENT)
+            }
+            loadTrack.addView(loadBar)
+            val barAnim = ObjectAnimator.ofFloat(
+                loadBar,
+                View.TRANSLATION_X,
+                -dp(120).toFloat(),
+                activity.resources.displayMetrics.widthPixels.toFloat()
+            ).apply {
+                duration = 1050L
+                repeatCount = ValueAnimator.INFINITE
+                start()
+            }
+
+            val ua = StudioGeminiClient.getDeviceUserAgent(activity)
+            val wv = WebView(activity).apply {
+                layoutParams = FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
+                )
+                setBackgroundColor(cBg)
+                settings.javaScriptEnabled = true
+                settings.domStorageEnabled = true
+                settings.databaseEnabled = true
+                settings.userAgentString = ua
+                settings.setSupportMultipleWindows(false)
+                val cm = CookieManager.getInstance()
+                cm.setAcceptCookie(true)
+                cm.setAcceptThirdPartyCookies(this, true)
+                webViewClient = object : WebViewClient() {
+                    override fun shouldOverrideUrlLoading(v: WebView?, req: WebResourceRequest?): Boolean {
+                        val u = req?.url ?: return false
+                        val scheme = u.scheme.orEmpty()
+                        if ((scheme == "http" || scheme == "https") && isGoogleHost(u.host.orEmpty())) return false
+                        try {
+                            activity.startActivity(Intent(Intent.ACTION_VIEW, u))
+                        } catch (_: Exception) {
+                        }
+                        return true
+                    }
+
+                    override fun onPageStarted(v: WebView?, url: String?, favicon: Bitmap?) {
+                        loadTrack.visibility = View.VISIBLE
+                        if (!barAnim.isRunning) barAnim.start()
+                    }
+
+                    override fun onPageFinished(v: WebView?, url: String?) {
+                        loadTrack.visibility = View.GONE
+                        val u = url.orEmpty()
+                        if (u.contains("gemini.google.com") && !u.contains("accounts.google.com")) {
+                            StudioGeminiClient.markWebSignedIn(activity)
+                            currentTasksUrl = u
+                            saveWebTaskToHistory(activity, u, v?.title)
+                            // Clean touch highlights & automatically prefer Neon model if model picker is visible
+                            v?.evaluateJavascript(
+                                """
+                                (function(){
+                                  try {
+                                    if (!document.getElementById('xcluice-polish')) {
+                                      var st = document.createElement('style');
+                                      st.id = 'xcluice-polish';
+                                      st.innerHTML = '*{-webkit-tap-highlight-color:transparent !important;}';
+                                      document.head.appendChild(st);
+                                    }
+                                    // Prefer Task toggle + Neon model when present
+                                    setTimeout(function() {
+                                      var btns = document.querySelectorAll('button, [role="button"], [role="tab"]');
+                                      for (var i = 0; i < btns.length; i++) {
+                                        var txt = (btns[i].innerText || '').trim();
+                                        if (txt === 'Task' || txt === 'Tasks') {
+                                          var sel = btns[i].getAttribute('aria-selected') || btns[i].getAttribute('aria-pressed');
+                                          if (sel === 'false') btns[i].click();
+                                        }
+                                      }
+                                      if (!window.__xcluiceNeonTried) {
+                                        window.__xcluiceNeonTried = true;
+                                        var all = document.querySelectorAll('button, [role="button"]');
+                                        for (var j = 0; j < all.length; j++) {
+                                          var t = (all[j].innerText || '').toLowerCase();
+                                          if ((t.indexOf('hydrogen') !== -1 || t.indexOf('flash') !== -1 || t.indexOf('fast') !== -1) && t.indexOf('neon') === -1 && t.length < 36) {
+                                            all[j].click();
+                                            setTimeout(function() {
+                                              var opts = document.querySelectorAll('[role="menuitem"], [role="option"], button');
+                                              for (var k = 0; k < opts.length; k++) {
+                                                if ((opts[k].innerText || '').toLowerCase().indexOf('neon') !== -1) {
+                                                  opts[k].click();
+                                                  break;
+                                                }
+                                              }
+                                            }, 350);
+                                            break;
+                                          }
+                                        }
+                                      }
+                                    }, 900);
+                                  } catch(e){}
+                                })();
+                                """.trimIndent(),
+                                null
+                            )
+                        }
+                    }
+
+                    override fun doUpdateVisitedHistory(v: WebView?, url: String?, isReload: Boolean) {
+                        val u = url.orEmpty()
+                        if (u.contains("gemini.google.com/")) {
+                            currentTasksUrl = u
+                            saveWebTaskToHistory(activity, u, v?.title)
+                        }
+                    }
+                }
+                loadUrl(currentTasksUrl)
+            }
+
+            tasksWebView = wv
+            webHost.addView(wv)
+            webHost.addView(loadTrack)
+            root.addView(webHost)
+            return
+        }
+
+        // ============================================================
+        // MODE B (OPTIONAL API KEY): DIRECT GEMINI 4 NEON NATIVE UI
+        // ============================================================
+        val pkg = StudioCloudBuilder.slugPackage(appName)
         val scroll = ScrollView(activity).apply {
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
             isVerticalScrollBarEnabled = false
@@ -773,7 +966,6 @@ object StudioTabController {
                 gravity = Gravity.CENTER_HORIZONTAL
                 setPadding(dp(8), dp(24), dp(8), dp(16))
             }
-
             val logoCircle = LinearLayout(activity).apply {
                 gravity = Gravity.CENTER
                 background = box(cSurface, 18, cBorder)
@@ -784,7 +976,7 @@ object StudioTabController {
             welcomeWrap.addView(logoCircle)
 
             val h1 = TextView(activity).apply {
-                text = "Run a Gemini task"
+                text = "Gemini 4 Neon"
                 setTextColor(cText)
                 textSize = 21f
                 typeface = Typeface.DEFAULT_BOLD
@@ -794,7 +986,7 @@ object StudioTabController {
             welcomeWrap.addView(h1)
 
             val sub = TextView(activity).apply {
-                text = "Plan, code, debug, or autonomously build & sign Android APKs."
+                text = "Direct Neon API mode — plan, code, or autonomously build signed Android APKs."
                 setTextColor(cMuted)
                 textSize = 13f
                 gravity = Gravity.CENTER
@@ -841,15 +1033,7 @@ object StudioTabController {
                     addView(textCol)
 
                     attachSpringPress(this)
-                    setOnClickListener {
-                        if (!StudioGeminiClient.isSignedIn(activity)) {
-                            StudioGeminiClient.showGoogleSignInDialog(activity, isDark) {
-                                runGeminiTask(activity, promptText, isDark, onPublished)
-                            }
-                        } else {
-                            runGeminiTask(activity, promptText, isDark, onPublished)
-                        }
-                    }
+                    setOnClickListener { runGeminiTask(activity, promptText, isDark, onPublished) }
                 }
                 animateSlideFadeIn(row, 100L + idx * 55L, 14f)
                 welcomeWrap.addView(row)
@@ -938,7 +1122,6 @@ object StudioTabController {
                         }
                         rightCol.addView(dotsRow)
                     }
-
                     agentRow.addView(rightCol)
                     if (isNew) animateSlideFadeIn(agentRow, 30L, 12f)
                     feed.addView(agentRow)
@@ -947,7 +1130,6 @@ object StudioTabController {
             lastAnimatedMsgIndex = messages.lastIndex
         }
 
-        // Live Agent Task Steps Checklist Card (Claude Code / OpenCode style)
         if (taskSteps.isNotEmpty()) {
             val stepsCard = LinearLayout(activity).apply {
                 orientation = LinearLayout.VERTICAL
@@ -999,7 +1181,6 @@ object StudioTabController {
             feed.addView(stepsCard)
         }
 
-        // Collapsible Agent Tool Card: File Write + Cloud Build
         val code = latestCode
         if (!code.isNullOrBlank()) {
             val lineCount = code.lines().size
@@ -1013,7 +1194,6 @@ object StudioTabController {
                     ViewGroup.LayoutParams.WRAP_CONTENT
                 ).apply { bottomMargin = dp(12) }
             }
-
             val fileHeader = LinearLayout(activity).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
@@ -1245,43 +1425,9 @@ object StudioTabController {
                         setPadding(dp(7), 0, 0, 0)
                     })
                     attachSpringPress(this)
-                    setOnClickListener {
-                        triggerCloudBuild(activity, pkg, code, isDark, onPublished)
-                    }
+                    setOnClickListener { triggerCloudBuild(activity, pkg, code, isDark, onPublished) }
                 }
                 btnRow.addView(buildBtn)
-
-                if (built?.status == "failure" && !built.errorLog.isNullOrBlank()) {
-                    val fixBtn = LinearLayout(activity).apply {
-                        orientation = LinearLayout.HORIZONTAL
-                        gravity = Gravity.CENTER
-                        background = box(cBg, 10, cCoral)
-                        setPadding(dp(12), dp(10), dp(12), dp(10))
-                        layoutParams = LinearLayout.LayoutParams(
-                            ViewGroup.LayoutParams.WRAP_CONTENT,
-                            ViewGroup.LayoutParams.WRAP_CONTENT
-                        ).apply { marginStart = dp(8) }
-                        isEnabled = !isGenerating
-                        addView(StudioIcons.view(activity, StudioIcons.Kind.WRENCH, 14, cCoral))
-                        addView(TextView(activity).apply {
-                            text = "Fix Error"
-                            setTextColor(cCoral)
-                            textSize = 12.5f
-                            typeface = Typeface.DEFAULT_BOLD
-                            setPadding(dp(6), 0, 0, 0)
-                        })
-                        attachSpringPress(this)
-                        setOnClickListener {
-                            runGeminiTask(
-                                activity,
-                                "Fix this Kotlin Gradle compiler error and return the complete fixed MainActivity.kt:\n${built.errorLog}",
-                                isDark,
-                                onPublished
-                            )
-                        }
-                    }
-                    btnRow.addView(fixBtn)
-                }
                 toolCard.addView(btnRow)
             }
             feed.addView(toolCard)
@@ -1294,7 +1440,6 @@ object StudioTabController {
             scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
         }
 
-        // 3. PINNED BOTTOM FLOATING COMPOSER
         val composerWrap = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(cBg)
@@ -1309,7 +1454,7 @@ object StudioTabController {
         val promptEt = EditText(activity).apply {
             setText(promptDraft)
             setSelection(promptDraft.length)
-            hint = if (messages.isEmpty()) "Describe a task or Android app for Gemini..." else "Continue task or refine..."
+            hint = "Ask Gemini 4 Neon..."
             setTextColor(cText)
             setHintTextColor(cMuted)
             textSize = 14.5f
@@ -1331,7 +1476,6 @@ object StudioTabController {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-
         val engineChip = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -1339,7 +1483,7 @@ object StudioTabController {
             setPadding(dp(9), dp(5), dp(9), dp(5))
             addView(StudioIcons.view(activity, StudioIcons.Kind.SPARKLE, 12, cCoral))
             addView(TextView(activity).apply {
-                text = StudioGeminiClient.getEngineLabel(activity)
+                text = "gemini-4-neon"
                 setTextColor(cMuted)
                 textSize = 11f
                 typeface = Typeface.MONOSPACE
@@ -1351,10 +1495,7 @@ object StudioTabController {
             }
         }
         composerFooter.addView(engineChip)
-
-        composerFooter.addView(View(activity).apply {
-            layoutParams = LinearLayout.LayoutParams(0, dp(1), 1f)
-        })
+        composerFooter.addView(View(activity).apply { layoutParams = LinearLayout.LayoutParams(0, dp(1), 1f) })
 
         val sendBtn = LinearLayout(activity).apply {
             gravity = Gravity.CENTER
@@ -1374,12 +1515,6 @@ object StudioTabController {
                 val txt = promptDraft.trim()
                 if (txt.isBlank()) {
                     Toast.makeText(activity, "Type a task first", Toast.LENGTH_SHORT).show()
-                    return@setOnClickListener
-                }
-                if (!StudioGeminiClient.isSignedIn(activity)) {
-                    StudioGeminiClient.showGoogleSignInDialog(activity, isDark) {
-                        runGeminiTask(activity, txt, isDark, onPublished)
-                    }
                     return@setOnClickListener
                 }
                 runGeminiTask(activity, txt, isDark, onPublished)
@@ -1503,14 +1638,14 @@ object StudioTabController {
         root.addView(swatchScroll)
 
         root.addView(TextView(activity).apply {
-            text = "Optional Gemini API Key (aistudio.google.com)"
+            text = "Optional Gemini 4 Neon API Key (leave blank for Google Gemini Tasks agent)"
             setTextColor(cMuted)
             textSize = 12f
             setPadding(0, dp(14), 0, dp(4))
         })
         val keyEt = EditText(activity).apply {
             setText(StudioGeminiClient.getApiKey(activity))
-            hint = "Leave blank to use Google Sign-In"
+            hint = "Leave blank to use Google Gemini Tasks"
             setTextColor(cText)
             setHintTextColor(cMuted)
             textSize = 13f
@@ -1566,13 +1701,13 @@ object StudioTabController {
     ) {
         val isFollowUp = messages.isNotEmpty()
         messages.add(StudioChatMsg(isUser = true, text = userText))
-        val replyMsg = StudioChatMsg(isUser = false, text = "Running Gemini task...")
+        val replyMsg = StudioChatMsg(isUser = false, text = "Running Gemini 4 Neon...")
         messages.add(replyMsg)
         promptDraft = ""
         isGenerating = true
 
         taskSteps.clear()
-        taskSteps.add(StudioTaskStep("Run Gemini agent task", "running"))
+        taskSteps.add(StudioTaskStep("Run Gemini 4 Neon task", "running"))
         saveCurrentSession(activity)
         refreshFullScreen(activity, isDark, onPublished)
 
@@ -1611,7 +1746,6 @@ object StudioTabController {
                     buildResult = null
                     taskSteps.add(StudioTaskStep("Write MainActivity.kt (${extracted.lines().size} lines)", "done"))
                     saveCurrentSession(activity)
-                    // Autonomous agent: if signed in to Developer Account, auto-start cloud APK build!
                     if (DeveloperServerClient.getCurrentDeveloper(activity) != null) {
                         taskSteps.add(StudioTaskStep("Compile signed APK in cloud", "running"))
                         refreshFullScreen(activity, isDark, onPublished)
@@ -1705,10 +1839,9 @@ object StudioTabController {
                             isBuilding = false
                             taskSteps.lastOrNull { it.status == "running" }?.status = "error"
                             buildStatusText = "Build failed:\n${status.errorLog ?: "Compilation error"}"
-                            // Autonomous auto-fix loop (up to 1 automatic retry)
                             if (autoFixAttempts < 1 && !status.errorLog.isNullOrBlank()) {
                                 autoFixAttempts++
-                                taskSteps.add(StudioTaskStep("Auto-fixing compiler error with Gemini", "running"))
+                                taskSteps.add(StudioTaskStep("Auto-fixing compiler error with Gemini 4 Neon", "running"))
                                 refreshFullScreen(activity, isDark, onPublished)
                                 runGeminiTask(
                                     activity,

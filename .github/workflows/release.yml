@@ -55,10 +55,11 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.5.4' }}
-          name: Xcluice Play ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.5.4' }}
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.5.5' }}
+          name: Xcluice Play ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.5.5' }}
           body: |
-            - Studio now runs autonomous Gemini Tasks (live animated task checklist, general coding/planning/debugging tasks, automatic cloud APK builds when Kotlin code is generated, and automatic compiler error self-fixing)
-            - Added animated slide-out Sidebar Drawer for Past Chats & Tasks with persistent local history, relative timestamps, APK badges, and quick delete
-            - Smooth native animations and crisp Lucide-style vector icons across every part of Studio
+            - Studio now runs Google's real Gemini Tasks agent (formerly Spark) at https://gemini.google.com/tasks with automatic Gemini 4 Neon model selection inside our full-screen animated Studio frame
+            - Direct API mode now defaults to gemini-4-neon
+            - Animated Past Chats & Tasks sidebar automatically tracks and reopens your Gemini Tasks sessions
+            - Real OPPO device User-Agent, crisp Lucide-style vector icons, and smooth animations everywhere
           files: XcluicePlay-release.apk
