@@ -1,0 +1,2 @@
+-keep class com.xcluice.play.** { *; }
+-dontwarn kotlin.**

@@ -1,0 +1,61 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <uses-permission android:name="android.permission.REQUEST_DELETE_PACKAGES" />
+
+    <queries>
+        <package android:name="com.xcluice.dieforwin" />
+        <package android:name="com.xcluice.computewars" />
+        <package android:name="com.xcluice.minimilitia3d" />
+        <package android:name="com.xcluice.jetstrike" />
+        <package android:name="com.xcluice.oreogem" />
+        <package android:name="com.xcluice.pexipdf" />
+        <package android:name="com.xcluice.app" />
+        <package android:name="com.xcluice.custosis" />
+        <package android:name="com.xcluice.sniptext" />
+        <package android:name="com.xcluice.oppocaller" />
+        <package android:name="com.xcluice.digitalwellbeing" />
+        <package android:name="com.xcluice.blitz" />
+        <package android:name="com.xcluice.ytgrab" />
+        <package android:name="com.xcluice.thelauncherwearemaking" />
+        <package android:name="app.lumen.keyboard" />
+        <package android:name="com.xcluice.salah" />
+        <package android:name="com.xcluice.manzil" />
+        <package android:name="com.xcluice.iconstudio" />
+        <package android:name="com.xcluice.jarvis" />
+        <package android:name="com.xcluice.syllabus" />
+        <package android:name="com.xcluice.frost" />
+        <package android:name="com.xcluice.geminishell" />
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
+    </queries>
+
+    <application
+        android:allowBackup="true"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher_round"
+        android:label="@string/app_name"
+        android:supportsRtl="true"
+        android:theme="@style/Theme.XcluicePlay">
+
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:configChanges="orientation|screenSize|keyboardHidden|uiMode"
+            android:windowSoftInputMode="adjustResize">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <receiver
+            android:name=".InstallResultReceiver"
+            android:exported="false" />
+    </application>
+</manifest>
