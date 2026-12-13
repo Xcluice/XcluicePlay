@@ -5,6 +5,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
 
 data class StoreApp(
@@ -24,7 +25,11 @@ data class StoreApp(
     val featured: Boolean = false,
     val featuredBadge: String = "",
     val featuredHeadline: String = "",
-    val featuredColors: IntArray = intArrayOf(0xFF16222A.toInt(), 0xFF01875F.toInt())
+    val featuredColors: IntArray = intArrayOf(0xFF16222A.toInt(), 0xFF01875F.toInt()),
+    val remoteIconUrl: String? = null,
+    val developerLogoUrl: String? = null,
+    val isCommunityApp: Boolean = false,
+    val ownerId: String = ""
 )
 
 data class LiveReleaseInfo(
@@ -356,6 +361,20 @@ object StoreCatalog {
         )
     )
 
+    val communityApps = CopyOnWriteArrayList<StoreApp>()
+
+    fun allApps(): List<StoreApp> = communityApps.toList() + APPS
+
+    fun setCommunityApps(items: List<Pair<StoreApp, LiveReleaseInfo>>) {
+        communityApps.clear()
+        synchronized(cache) {
+            items.forEach { (app, release) ->
+                communityApps.add(app)
+                cache[app.id] = release
+            }
+        }
+    }
+
     private val executor = Executors.newFixedThreadPool(4)
     private val cache = HashMap<String, LiveReleaseInfo>()
 
@@ -400,6 +419,13 @@ object StoreCatalog {
         forceRefresh: Boolean = false,
         onResult: (LiveReleaseInfo) -> Unit
     ) {
+        if (app.isCommunityApp) {
+            val cached = getCached(app.id)
+            if (cached != null && (!cached.apkDownloadUrl.isNullOrBlank() || app.repoOwner.isBlank() || app.repoName.isBlank())) {
+                onResult(cached)
+                return
+            }
+        }
         if (!forceRefresh) {
             getCached(app.id)?.let {
                 onResult(it)
@@ -424,6 +450,10 @@ object StoreCatalog {
             )
             synchronized(cache) { cache[app.id] = info }
             onResult(info)
+            return
+        }
+        if (app.repoOwner.isBlank() || app.repoName.isBlank()) {
+            getCached(app.id)?.let { onResult(it) }
             return
         }
         executor.execute {
@@ -519,7 +549,7 @@ object StoreCatalog {
             readTimeout = 12000
             instanceFollowRedirects = true
             setRequestProperty("Accept", "application/vnd.github+json")
-            setRequestProperty("User-Agent", "XcluicePlay-Android/1.2")
+            setRequestProperty("User-Agent", "XcluicePlay-Android/1.4")
         }
     }
 

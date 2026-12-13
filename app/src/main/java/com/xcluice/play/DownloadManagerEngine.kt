@@ -232,6 +232,18 @@ object DownloadManagerEngine {
         updateState(DownloadProgressState(appId, DownloadPhase.IDLE))
     }
 
+    fun deleteDownloadedApk(context: Context, appId: String) {
+        if (appId.isBlank()) return
+        try {
+            val dir = context.getExternalFilesDir("apks") ?: return
+            val apkFile = File(dir, "$appId.apk")
+            val partFile = File(dir, "$appId.apk.part")
+            if (apkFile.exists()) apkFile.delete()
+            if (partFile.exists()) partFile.delete()
+        } catch (_: Exception) {
+        }
+    }
+
     fun markInstallFinished(appId: String) {
         updateState(DownloadProgressState(appId, DownloadPhase.IDLE))
     }
@@ -244,7 +256,7 @@ object DownloadManagerEngine {
                 connectTimeout = 15000
                 readTimeout = 20000
                 instanceFollowRedirects = false
-                setRequestProperty("User-Agent", "XcluicePlay-Android/1.2")
+                setRequestProperty("User-Agent", "XcluicePlay-Android/1.4")
                 if (rangeStart > 0L) {
                     setRequestProperty("Range", "bytes=$rangeStart-")
                 }

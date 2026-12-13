@@ -38,9 +38,11 @@ class InstallResultReceiver : BroadcastReceiver() {
                 if (appId.isNotBlank() && !versionTag.isNullOrBlank()) {
                     ApkInstaller.recordInstalledReleaseTag(context, appId, versionTag)
                 }
+                // Auto-delete downloaded APK immediately after installation succeeds
+                DownloadManagerEngine.deleteDownloadedApk(context, appId)
                 DownloadManagerEngine.markInstallFinished(appId)
                 onInstallEvent?.invoke(appId, true, "Installed successfully")
-                Toast.makeText(context, "Installed successfully", Toast.LENGTH_SHORT).show()
+                Toast.makeText(context, "Installed & cleaned up APK", Toast.LENGTH_SHORT).show()
             }
             else -> {
                 DownloadManagerEngine.markInstallFinished(appId)
