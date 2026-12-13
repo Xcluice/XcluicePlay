@@ -40,7 +40,7 @@ jobs:
         run: |
           set -o pipefail
           if ! gradle assembleRelease --no-daemon --console=plain 2>&1 | tee gradle_build.log; then
-            grep -E "(^e: |FAILURE:|What went wrong:|Execution failed|error:)" gradle_build.log | head -n 30 | while IFS= read -r line; do
+            grep -E "(e: |FAILURE:|What went wrong:|Execution failed|error:)" gradle_build.log | head -n 30 | while IFS= read -r line; do
               echo "::error::$line"
             done
             exit 1
@@ -55,10 +55,10 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.5.1' }}
-          name: Xcluice Play ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.5.1' }}
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.5.2' }}
+          name: Xcluice Play ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.5.2' }}
           body: |
-            - Redesigned Me → Studio with a clean Claude Code-style terminal & tool-call UI
-            - Fixed Gemini HTTP 400 errors by replacing fragile raw RPC requests with a hidden background Gemini WebView engine (+ optional Gemini API key support)
-            - Fixed Google login alert showing Pixel 4 by using your device's real Android User-Agent
+            - True full-screen Studio agent workspace inspired by OpenCode Web & Claude Code UI (pinned header, full-height chat & collapsible tool-call stream, pinned floating bottom composer)
+            - Replaced all unicode symbols with crisp Lucide-style native vector icons (StudioIcons)
+            - Uses hidden Gemini WebView engine (zero HTTP 400s) + real device User-Agent
           files: XcluicePlay-release.apk
