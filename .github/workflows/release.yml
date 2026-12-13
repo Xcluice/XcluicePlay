@@ -55,11 +55,11 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.5.5' }}
-          name: Xcluice Play ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.5.5' }}
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.5.6' }}
+          name: Xcluice Play ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.5.6' }}
           body: |
-            - Studio now runs Google's real Gemini Tasks agent (formerly Spark) at https://gemini.google.com/tasks with automatic Gemini 4 Neon model selection inside our full-screen animated Studio frame
-            - Direct API mode now defaults to gemini-4-neon
-            - Animated Past Chats & Tasks sidebar automatically tracks and reopens your Gemini Tasks sessions
-            - Real OPPO device User-Agent, crisp Lucide-style vector icons, and smooth animations everywhere
+            - 100% Native Claude Code / OpenCode full-screen Studio UI always on top (never renders the raw Gemini website)
+            - Runs Google Gemini Tasks (https://gemini.google.com/tasks, formerly Spark) + Gemini 4 Neon in a full-viewport background engine behind the opaque native layer so Chromium never throttles it
+            - Enforces Gemini Tasks mode (not simple chat), auto-selects Gemini 4 Neon, and streams live agent steps + responses directly into the native UI
+            - Animated Past Chats & Tasks sidebar restores both native threads and background Gemini Tasks URLs
           files: XcluicePlay-release.apk
