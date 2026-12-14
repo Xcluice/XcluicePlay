@@ -509,8 +509,8 @@ object StudioGeminiClient {
     /**
      * Runs a task exclusively via:
      * - Default: Background Google Gemini Tasks agent (https://gemini.google.com/tasks) + Gemini 4 Neon
-     *   with real WebView focus handoff, passive fetch stream tap, DOM-to-Markdown extraction, and
-     *   automatic observer re-attachment across /tasks -> /tasks/<id> navigations.
+     *   with real WebView focus handoff, passive XHR + fetch stream tap, Shadow-DOM/iframe DOM-to-Markdown
+     *   extraction, and automatic observer re-attachment across /tasks -> /tasks/<id> navigations.
      * - Optional API Key: Direct Gemini 4 Neon REST API (gemini-4-neon)
      */
     fun streamPrompt(
@@ -702,40 +702,88 @@ object StudioGeminiClient {
         }
     }
 
-    private const val WARMUP_TASKS_AND_NEON_JS = """
-(function(){
-  try {
-    // Passive read-only fetch observer: reads raw Markdown from Gemini Tasks' own stream without sending any chat requests
-    if (!window.__xcluiceFetchHooked && typeof window.fetch === 'function') {
-      window.__xcluiceFetchHooked = true;
-      window.__xcluiceNetReply = '';
-      window.__xcluiceNetUpdatedAt = 0;
-      var origFetch = window.fetch.bind(window);
-      function parseGeminiStreamChunk(line) {
-        var t = (line || '').trim();
-        if (!t || t === ")]}'" || /^\d+$/.test(t) || t[0] !== '[') return;
-        try {
-          var env = JSON.parse(t);
-          for (var i = 0; i < env.length; i++) {
-            var part = env[i];
-            if (!Array.isArray(part) || typeof part[2] !== 'string') continue;
-            var pj = JSON.parse(part[2]);
-            var cands = pj && pj[4];
-            if (Array.isArray(cands) && cands.length > 0 && Array.isArray(cands[0])) {
-              var c0 = cands[0];
-              var txt = (Array.isArray(c0[1]) && typeof c0[1][0] === 'string') ? c0[1][0] : '';
-              if (txt.indexOf('googleusercontent.com/card_content/') !== -1 && Array.isArray(c0[22]) && c0[22][0]) {
-                txt = c0[22][0];
-              }
-              txt = txt.replace(/https?:\/\/googleusercontent\.com\/(?:\w+\/)+\d+\n*/g, '').trim();
-              if (txt && txt.length >= (window.__xcluiceNetReply || '').length * 0.5) {
-                window.__xcluiceNetReply = txt;
-                window.__xcluiceNetUpdatedAt = Date.now();
-              }
+    /**
+     * Passive read-only observer for BOTH XMLHttpRequest (used by Google Wiz / Closure XhrIo on gemini.google.com/tasks)
+     * and window.fetch. Never sends any requests itself — only reads Gemini Tasks' own streamed responses.
+     */
+    private const val SHARED_NET_TAP_JS = """
+  function installPassiveNetworkTap() {
+    if (window.__xcluiceNetTapInstalled) return;
+    window.__xcluiceNetTapInstalled = true;
+    window.__xcluiceNetReply = window.__xcluiceNetReply || '';
+    window.__xcluiceNetUpdatedAt = window.__xcluiceNetUpdatedAt || 0;
+
+    function parseGeminiStreamChunk(line) {
+      var t = (line || '').trim();
+      if (!t || t === ")]}'" || /^\d+$/.test(t) || t[0] !== '[') return;
+      try {
+        var env = JSON.parse(t);
+        for (var i = 0; i < env.length; i++) {
+          var part = env[i];
+          if (!Array.isArray(part) || typeof part[2] !== 'string') continue;
+          var pj = null;
+          try { pj = JSON.parse(part[2]); } catch(e) { continue; }
+          var cands = pj && pj[4];
+          if (Array.isArray(cands) && cands.length > 0 && Array.isArray(cands[0])) {
+            var c0 = cands[0];
+            var txt = (Array.isArray(c0[1]) && typeof c0[1][0] === 'string') ? c0[1][0] : '';
+            if (txt.indexOf('googleusercontent.com/card_content/') !== -1 && Array.isArray(c0[22]) && c0[22][0]) {
+              txt = c0[22][0];
+            }
+            txt = txt.replace(/https?:\/\/googleusercontent\.com\/(?:\w+\/)+\d+\n*/g, '').trim();
+            if (txt && txt.length >= (window.__xcluiceNetReply || '').length * 0.5) {
+              window.__xcluiceNetReply = txt;
+              window.__xcluiceNetUpdatedAt = Date.now();
             }
           }
-        } catch(e) {}
-      }
+        }
+      } catch(e) {}
+    }
+
+    function isTargetUrl(u) {
+      if (!u) return false;
+      return u.indexOf('StreamGenerate') !== -1 ||
+        u.indexOf('batchexecute') !== -1 ||
+        u.indexOf('BardFrontendService') !== -1 ||
+        u.indexOf('Task') !== -1 ||
+        u.indexOf('task') !== -1;
+    }
+
+    // 1. Hook XMLHttpRequest (Google Wiz / Angular XhrIo primary transport)
+    if (typeof XMLHttpRequest !== 'undefined' && XMLHttpRequest.prototype) {
+      var origOpen = XMLHttpRequest.prototype.open;
+      var origSend = XMLHttpRequest.prototype.send;
+      XMLHttpRequest.prototype.open = function(method, url) {
+        try { this.__xcluiceUrl = typeof url === 'string' ? url : String(url || ''); } catch(e) {}
+        return origOpen.apply(this, arguments);
+      };
+      XMLHttpRequest.prototype.send = function() {
+        var xhr = this;
+        var u = xhr.__xcluiceUrl || '';
+        if (isTargetUrl(u)) {
+          var parsedLen = 0;
+          var onData = function() {
+            try {
+              if (xhr.responseType && xhr.responseType !== '' && xhr.responseType !== 'text') return;
+              var raw = xhr.responseText || '';
+              if (raw.length <= parsedLen) return;
+              parsedLen = raw.length;
+              var lines = raw.split('\n');
+              for (var k = 0; k < lines.length; k++) parseGeminiStreamChunk(lines[k]);
+            } catch(e) {}
+          };
+          try {
+            xhr.addEventListener('progress', onData);
+            xhr.addEventListener('load', onData);
+          } catch(e) {}
+        }
+        return origSend.apply(this, arguments);
+      };
+    }
+
+    // 2. Hook window.fetch as well
+    if (typeof window.fetch === 'function') {
+      var origFetch = window.fetch.bind(window);
       window.fetch = function() {
         var args = arguments;
         var reqUrl = '';
@@ -743,7 +791,7 @@ object StudioGeminiClient {
           reqUrl = typeof args[0] === 'string' ? args[0] : (args[0] && args[0].url ? args[0].url : '');
         } catch(e) {}
         var p = origFetch.apply(window, args);
-        if (reqUrl && reqUrl.indexOf('StreamGenerate') !== -1) {
+        if (isTargetUrl(reqUrl)) {
           p.then(function(res) {
             try {
               var clone = res.clone();
@@ -772,6 +820,14 @@ object StudioGeminiClient {
         return p;
       };
     }
+  }
+"""
+
+    private const val WARMUP_TASKS_AND_NEON_JS = """
+(function(){
+  try {
+$SHARED_NET_TAP_JS
+    installPassiveNetworkTap();
 
     var tries = 0;
     function warm() {
@@ -817,6 +873,8 @@ object StudioGeminiClient {
 """
 
     private const val SHARED_REPLY_HELPERS_JS = """
+$SHARED_NET_TAP_JS
+
   function queryAllDeep(selector, root) {
     var out = [];
     var seen = new Set();
@@ -968,32 +1026,26 @@ object StudioGeminiClient {
     return md || cleanText(root.innerText || root.textContent || '');
   }
 
-  function getResponseNodes() {
-    var sels = [
-      'model-response .markdown',
-      'model-response .model-response-text',
-      'model-response message-content',
-      'model-response',
-      '[data-message-author-role="model"]',
-      '.response-container-content .markdown',
-      '.response-container-content',
-      'message-content .markdown',
-      'message-content',
-      'structured-content-container',
-      'response-container',
-      '[class*="task-result"]',
-      '[class*="task-output"]',
-      '[class*="final-response"]',
-      '[class*="agent-response"]',
-      'main .markdown',
-      'main [class*="markdown"]'
-    ];
-    for (var i = 0; i < sels.length; i++) {
-      var list = queryAllDeep(sels[i]);
-      if (list && list.length > 0) return list;
-    }
-    return [];
-  }
+  var RESPONSE_SELECTORS = [
+    'model-response .markdown',
+    'model-response .model-response-text',
+    'model-response message-content',
+    'model-response',
+    '[data-message-author-role="model"]',
+    '.response-container-content .markdown',
+    '.response-container-content',
+    'message-content .markdown',
+    'message-content',
+    'structured-content-container',
+    'response-container',
+    '[class*="task-result"]',
+    '[class*="task-output"]',
+    '[class*="final-response"]',
+    '[class*="agent-response"]',
+    '[class*="markdown-main-panel"]',
+    'main .markdown',
+    'main [class*="markdown"]'
+  ];
 
   var UI_CHROME_SKIP = {
     'show thinking': 1, 'hide thinking': 1, 'thinking': 1, 'thinking...': 1,
@@ -1003,19 +1055,49 @@ object StudioGeminiClient {
     'new chat': 1, 'new task': 1, 'settings': 1, 'sign in': 1
   };
 
-  function collectMainTextLines() {
+  function collectResponseSnapshot() {
+    var seenTexts = {};
+    for (var i = 0; i < RESPONSE_SELECTORS.length; i++) {
+      var list = queryAllDeep(RESPONSE_SELECTORS[i]);
+      for (var j = 0; j < list.length; j++) {
+        var md = domToMarkdown(list[j]);
+        if (md) seenTexts[md] = true;
+      }
+    }
+    return seenTexts;
+  }
+
+  // Pierces Shadow DOM & same-origin iframes (unlike plain root.innerText) while skipping nav/chrome/composer
+  function collectDeepTextLines() {
     var root = document.querySelector('main, [role="main"]') || document.body;
     var lines = {};
     if (!root) return lines;
-    var raw = (root.innerText || '').split('\n');
-    for (var i = 0; i < raw.length; i++) {
-      var s = raw[i].trim();
-      if (s) lines[s] = true;
+    function walkText(node) {
+      if (!node) return;
+      if (node.nodeType === 3) {
+        var parts = (node.nodeValue || '').split('\n');
+        for (var i = 0; i < parts.length; i++) {
+          var s = parts[i].trim();
+          if (s) lines[s] = true;
+        }
+        return;
+      }
+      if (node.nodeType !== 1) return;
+      var tag = (node.tagName || '').toLowerCase();
+      if (tag === 'script' || tag === 'style' || tag === 'svg' || tag === 'nav' || tag === 'aside' || tag === 'button' || tag === 'textarea' || tag === 'rich-textarea') return;
+      if (node.getAttribute && node.getAttribute('contenteditable') === 'true') return;
+      if (node.shadowRoot) walkText(node.shadowRoot);
+      if (tag === 'iframe') {
+        try { if (node.contentDocument && node.contentDocument.body) walkText(node.contentDocument.body); } catch(e) {}
+      }
+      var kids = node.childNodes || [];
+      for (var k = 0; k < kids.length; k++) walkText(kids[k]);
     }
+    walkText(root);
     return lines;
   }
 
-  function extractDiffReply(baseLines, promptNorm) {
+  function extractDeepDiffReply(baseLines, promptNorm) {
     var root = document.querySelector('main, [role="main"]') || document.body;
     if (!root) return '';
     var promptLines = {};
@@ -1024,43 +1106,62 @@ object StudioGeminiClient {
       var ps = pSplit[p].trim();
       if (ps) promptLines[ps] = true;
     }
-    var raw = (root.innerText || '').split('\n');
     var kept = [];
     var seen = {};
-    for (var i = 0; i < raw.length; i++) {
-      var s = raw[i].trim();
-      if (s.length < 2) continue;
-      if (baseLines && baseLines[s]) continue;
-      if (promptLines[s] || s === promptNorm) continue;
-      if (UI_CHROME_SKIP[s.toLowerCase()]) continue;
-      if (seen[s]) continue;
-      seen[s] = true;
-      kept.push(s);
+    function walkText(node) {
+      if (!node) return;
+      if (node.nodeType === 3) {
+        var parts = (node.nodeValue || '').split('\n');
+        for (var i = 0; i < parts.length; i++) {
+          var s = parts[i].trim();
+          if (s.length < 2) continue;
+          if (baseLines && baseLines[s]) continue;
+          if (promptLines[s] || s === promptNorm) continue;
+          if (UI_CHROME_SKIP[s.toLowerCase()]) continue;
+          if (seen[s]) continue;
+          seen[s] = true;
+          kept.push(s);
+        }
+        return;
+      }
+      if (node.nodeType !== 1) return;
+      var tag = (node.tagName || '').toLowerCase();
+      if (tag === 'script' || tag === 'style' || tag === 'svg' || tag === 'nav' || tag === 'aside' || tag === 'button' || tag === 'textarea' || tag === 'rich-textarea' || tag === 'mat-icon') return;
+      if (node.getAttribute && (node.getAttribute('contenteditable') === 'true' || node.getAttribute('aria-hidden') === 'true')) return;
+      if (node.shadowRoot) walkText(node.shadowRoot);
+      if (tag === 'iframe') {
+        try { if (node.contentDocument && node.contentDocument.body) walkText(node.contentDocument.body); } catch(e) {}
+      }
+      var kids = node.childNodes || [];
+      for (var k = 0; k < kids.length; k++) walkText(kids[k]);
     }
+    walkText(root);
     return kept.join('\n').trim();
   }
 
-  function extractLatestReply(baseCount, baseLastText, baseLines, promptNorm, sendStartedAt) {
-    // 1. Prefer passive network stream capture (already raw Markdown from Gemini Tasks)
+  function extractLatestReply(baseSnapshot, baseLines, promptNorm, sendStartedAt) {
+    // 1. Prefer passive XHR / fetch stream capture (already raw Markdown from Gemini Tasks)
     if (window.__xcluiceNetReply && window.__xcluiceNetUpdatedAt >= sendStartedAt) {
       var netTxt = cleanText(window.__xcluiceNetReply);
-      if (netTxt && netTxt !== baseLastText) return netTxt;
+      if (netTxt && (!baseSnapshot || !baseSnapshot[netTxt])) return netTxt;
     }
-    // 2. Deep DOM + Shadow DOM response selectors converted back to clean Markdown
-    var nodes = getResponseNodes();
-    if (nodes && nodes.length > 0) {
-      if (nodes.length > baseCount) {
-        var last = nodes[nodes.length - 1];
-        var t1 = domToMarkdown(last);
-        if (t1 && t1 !== promptNorm && !UI_CHROME_SKIP[t1.toLowerCase()]) return t1;
-      }
-      var curLast = domToMarkdown(nodes[nodes.length - 1]);
-      if (curLast && curLast !== baseLastText && curLast !== promptNorm && !UI_CHROME_SKIP[curLast.toLowerCase()]) {
-        return curLast;
+    // 2. Check ALL deep DOM + Shadow DOM + iframe response selectors (do not stop on an empty skeleton)
+    var bestDom = '';
+    for (var i = 0; i < RESPONSE_SELECTORS.length; i++) {
+      var list = queryAllDeep(RESPONSE_SELECTORS[i]);
+      if (!list || list.length === 0) continue;
+      for (var j = list.length - 1; j >= 0; j--) {
+        var md = domToMarkdown(list[j]);
+        if (!md || md.length < 2) continue;
+        if (md === promptNorm || UI_CHROME_SKIP[md.toLowerCase()]) continue;
+        if (baseSnapshot && baseSnapshot[md]) continue;
+        if (md.length > bestDom.length) bestDom = md;
+        break;
       }
     }
-    // 3. Universal <main> text-diff fallback for custom Gemini Tasks layouts
-    var diff = extractDiffReply(baseLines, promptNorm);
+    if (bestDom) return bestDom;
+    // 3. Universal Shadow-DOM + iframe text-diff fallback for custom Gemini Tasks layouts
+    var diff = extractDeepDiffReply(baseLines, promptNorm);
     if (diff && diff.length >= 2) return diff;
     return '';
   }
@@ -1116,6 +1217,7 @@ object StudioGeminiClient {
   stopPrev();
 
 $SHARED_REPLY_HELPERS_JS
+  installPassiveNetworkTap();
 
   var lastReply = '';
   var lastStep = '';
@@ -1129,7 +1231,7 @@ $SHARED_REPLY_HELPERS_JS
       lastStep = step;
       try { window.StudioBridge.onStep(reqId, step, 'running'); } catch(e){}
     }
-    var reply = extractLatestReply(0, '', null, promptNorm, 0);
+    var reply = extractLatestReply(null, null, promptNorm, 0);
     var busy = isStillGenerating();
     if (reply && reply !== lastReply) {
       lastReply = reply;
@@ -1139,26 +1241,26 @@ $SHARED_REPLY_HELPERS_JS
     } else if (lastReply) {
       if (!busy) {
         stableTicks++;
-        if (stableTicks >= 4) {
+        if (stableTicks >= 9) {
           stopPrev();
           try { window.StudioBridge.onComplete(reqId, lastReply, location.href, document.title || '', '', '', ''); } catch(e){}
           return;
         }
       } else {
         busyStableTicks++;
-        if (busyStableTicks >= 28) {
+        if (busyStableTicks >= 64) {
           stopPrev();
           try { window.StudioBridge.onComplete(reqId, lastReply, location.href, document.title || '', '', '', ''); } catch(e){}
           return;
         }
       }
     }
-    if (elapsed > 180000) {
+    if (elapsed > 240000) {
       stopPrev();
       if (lastReply) {
         try { window.StudioBridge.onComplete(reqId, lastReply, location.href, document.title || '', '', '', ''); } catch(e){}
       } else {
-        try { window.StudioBridge.onError(reqId, 'Gemini Task finished in the background, but no text output appeared.'); } catch(e){}
+        try { window.StudioBridge.onError(reqId, 'Gemini Task finished in the background, but no text output appeared. Tap Inspect Page to view.'); } catch(e){}
       }
     }
   }
@@ -1166,7 +1268,7 @@ $SHARED_REPLY_HELPERS_JS
   window.__xcluicePollTimer = setInterval(tick, 280);
   try {
     window.__xcluiceObserver = new MutationObserver(function() {
-      var r = extractLatestReply(0, '', null, promptNorm, 0);
+      var r = extractLatestReply(null, null, promptNorm, 0);
       if (r && r !== lastReply) {
         lastReply = r;
         stableTicks = 0;
@@ -1209,6 +1311,7 @@ $SHARED_REPLY_HELPERS_JS
   }
 
 $SHARED_REPLY_HELPERS_JS
+  installPassiveNetworkTap();
 
   function findEditor() {
     var sels = [
@@ -1230,7 +1333,6 @@ $SHARED_REPLY_HELPERS_JS
         if (isVisibleEl(el)) return el;
       }
     }
-    // Fallback without strict visibility check in case CSS animation is mid-transition
     for (var k = 0; k < 5; k++) {
       var any = queryAllDeep(sels[k]);
       if (any && any.length > 0) return any[0];
@@ -1272,7 +1374,6 @@ $SHARED_REPLY_HELPERS_JS
       editor.dispatchEvent(new Event('change', { bubbles: true }));
       return;
     }
-    // Quill / rich-textarea contenteditable
     try {
       var sel = window.getSelection();
       var range = document.createRange();
@@ -1401,10 +1502,8 @@ $SHARED_REPLY_HELPERS_JS
     window.__xcluiceNetUpdatedAt = 0;
     var sendStartedAt = Date.now();
     var initialUrl = location.href;
-    var baseNodes = getResponseNodes();
-    var baseCount = baseNodes.length;
-    var baseLastText = baseCount > 0 ? domToMarkdown(baseNodes[baseCount - 1]) : '';
-    var baseLines = collectMainTextLines();
+    var baseSnapshot = collectResponseSnapshot();
+    var baseLines = collectDeepTextLines();
 
     setEditorValue(editor, promptText);
 
@@ -1462,7 +1561,7 @@ $SHARED_REPLY_HELPERS_JS
           sawActivity = true;
           bridgeStep(step, 'running');
         }
-        var reply = extractLatestReply(baseCount, baseLastText, baseLines, promptNorm, sendStartedAt);
+        var reply = extractLatestReply(baseSnapshot, baseLines, promptNorm, sendStartedAt);
         var busy = isStillGenerating();
         if (busy) sawActivity = true;
 
@@ -1475,15 +1574,15 @@ $SHARED_REPLY_HELPERS_JS
         } else if (lastReply) {
           if (!busy) {
             stableTicks++;
-            if (stableTicks >= 4) {
+            if (stableTicks >= 9) {
               stopPrev();
               try { window.StudioBridge.onComplete(reqId, lastReply, location.href, document.title || '', '', '', ''); } catch(e){}
               return;
             }
           } else {
-            // Even if a page spinner lingers, complete once text stops changing for ~8s
+            // Even if a page spinner lingers, complete once text stops changing for ~18s
             busyStableTicks++;
-            if (busyStableTicks >= 28) {
+            if (busyStableTicks >= 64) {
               stopPrev();
               try { window.StudioBridge.onComplete(reqId, lastReply, location.href, document.title || '', '', '', ''); } catch(e){}
               return;
@@ -1496,12 +1595,12 @@ $SHARED_REPLY_HELPERS_JS
           try { window.StudioBridge.onError(reqId, 'Gemini Tasks did not start the task. Tap Inspect Page to verify your session.'); } catch(e){}
           return;
         }
-        if (elapsed > 180000) {
+        if (elapsed > 240000) {
           stopPrev();
           if (lastReply) {
             try { window.StudioBridge.onComplete(reqId, lastReply, location.href, document.title || '', '', '', ''); } catch(e){}
           } else {
-            try { window.StudioBridge.onError(reqId, 'Gemini Task ran in the background, but no reply text appeared.'); } catch(e){}
+            try { window.StudioBridge.onError(reqId, 'Gemini Task ran in the background, but no reply text appeared. Tap Inspect Page to view.'); } catch(e){}
           }
         }
       }
@@ -1509,7 +1608,7 @@ $SHARED_REPLY_HELPERS_JS
       window.__xcluicePollTimer = setInterval(tick, 280);
       try {
         window.__xcluiceObserver = new MutationObserver(function() {
-          var r = extractLatestReply(baseCount, baseLastText, baseLines, promptNorm, sendStartedAt);
+          var r = extractLatestReply(baseSnapshot, baseLines, promptNorm, sendStartedAt);
           if (r && r !== lastReply) {
             lastReply = r;
             sawActivity = true;
@@ -1545,7 +1644,6 @@ $SHARED_REPLY_HELPERS_JS
       }
       return;
     }
-    // Every ~1s while waiting, auto-click "New task" / "Continue" / consent buttons if /tasks opened on a list or gate
     if (waitTicks % 8 === 0) {
       var clicked = tryOpenTasksComposerOrDismissGate();
       if (clicked) {

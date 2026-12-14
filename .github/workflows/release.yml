@@ -55,10 +55,10 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.6.1' }}
-          name: Xcluice Play ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.6.1' }}
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.6.2' }}
+          name: Xcluice Play ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.6.2' }}
           body: |
-            - Fixed "Gemini Tasks is still loading" race condition: waits for the background Gemini Tasks page to finish loading before injecting JS and automatically re-dispatches after redirects
-            - Broadened composer detection across Shadow DOM, same-origin iframes, plaintext-only contenteditable, and auto-clicks "New task" / onboarding / consent buttons if /tasks opens on a list or gate
-            - Added an optional 1-tap "Inspect Page" button on errors and in Settings to view/clear any Google prompt and return straight to native Studio
+            - Fixed missing replies in Studio by adding a passive XMLHttpRequest stream tap (Google Wiz/Angular uses XHR, not just fetch) alongside fetch to capture raw Markdown replies as Gemini Tasks streams them
+            - Fixed DOM response extraction stopping early on empty skeleton nodes and upgraded fallback text diff to pierce Shadow DOM and same-origin iframes
+            - Improved multi-step Gemini Tasks completion timing so replies stream cleanly without cutting off early
           files: XcluicePlay-release.apk
