@@ -37,11 +37,13 @@ sealed class SmartUpdateOutcome {
  *
  * Tier 2 — Zero-Server ZIP-Entry Smart Delta (HTTP Range):
  *   Works automatically on EVERY app in Xcluice Play even without a .xpatch file.
- *   Fetches the remote APK's ZIP Central Directory via HTTP Range, copies unchanged ZIP entries
- *   directly from the installed APK on device, downloads only changed entries + APK Signing Block,
- *   and cryptographically verifies the APK signature via Android PackageManager before installing.
+ *   Resolves Content-Length via HEAD and fetches the remote ZIP Central Directory via explicit
+ *   Range: bytes=START-END (avoiding GitHub CDN's HTTP 501 on suffix ranges).
+ *   Reuses unchanged ZIP entries directly from the installed APK — including payload-only reuse
+ *   when zipalign extra padding or build timestamps differ — then cryptographically verifies
+ *   the reconstructed APK signature via Android PackageManager before installing.
  *
- * Falls back transparently to full APK download if anything doesn't match or saves < 15%.
+ * Falls back transparently to full APK download if anything doesn't match or saves < 8%.
  */
 object SmartUpdateEngine {
 
@@ -53,7 +55,7 @@ object SmartUpdateEngine {
 
     private const val EOCD_SIG = 0x06054b50L
     private const val CD_ENTRY_SIG = 0x02014b50L
-    private const val MIN_SAVINGS_RATIO = 0.15
+    private const val MIN_SAVINGS_RATIO = 0.08
 
     private data class ZipEntryMeta(
         val name: String,
@@ -66,6 +68,8 @@ object SmartUpdateEngine {
         val uncompSize: Long,
         val localHeaderOffset: Long
     )
+
+    private data class HeadResult(val finalUrl: String, val contentLength: Long)
 
     private sealed class Segment {
         data class LocalCopy(val remoteStart: Long, val localStart: Long, val length: Long) : Segment()
@@ -402,13 +406,17 @@ object SmartUpdateEngine {
                 )
             )
 
-            val finalUrl = resolveFinalUrl(remoteApkUrl)
+            // Resolve final CDN URL and Content-Length via HEAD so we send explicit Range: bytes=START-END
+            // (GitHub Releases CDN returns HTTP 501 for suffix ranges like bytes=-65536)
+            val head = resolveFinalUrlAndSize(remoteApkUrl) ?: return SmartUpdateOutcome.Fallback
+            val finalUrl = head.finalUrl
+            val totalRemoteSize = head.contentLength
+            if (totalRemoteSize < 64 * 1024L) return SmartUpdateOutcome.Fallback
             if (cancelFlag.get()) return SmartUpdateOutcome.Cancelled
 
-            val tailResp = fetchRangeBytes(finalUrl, "bytes=-65536") ?: return SmartUpdateOutcome.Fallback
-            val totalRemoteSize = tailResp.totalSize
-            if (totalRemoteSize < 64 * 1024L) return SmartUpdateOutcome.Fallback
-
+            val tailStart = (totalRemoteSize - 65536L).coerceAtLeast(0L)
+            val tailResp = fetchRangeBytes(finalUrl, "bytes=$tailStart-${totalRemoteSize - 1}")
+                ?: return SmartUpdateOutcome.Fallback
             val tailBytes = tailResp.bytes
             val tailStartOffset = totalRemoteSize - tailBytes.size
             val eocdRel = findEocdOffset(tailBytes)
@@ -448,7 +456,7 @@ object SmartUpdateEngine {
                 if (span > 0L) localByName[e.name] = e to span
             }
 
-            val rawSegments = ArrayList<Segment>(remoteEntries.size + 2)
+            val rawSegments = ArrayList<Segment>(remoteEntries.size * 2 + 2)
             var cursor = 0L
 
             if (remoteEntries[0].localHeaderOffset > 0L) {
@@ -456,33 +464,60 @@ object SmartUpdateEngine {
                 cursor = remoteEntries[0].localHeaderOffset
             }
 
-            for (i in 0 until remoteEntries.size - 1) {
-                val r = remoteEntries[i]
-                val nextOff = remoteEntries[i + 1].localHeaderOffset
-                val rSpan = nextOff - r.localHeaderOffset
-                if (r.localHeaderOffset > cursor) {
-                    rawSegments.add(Segment.RemoteRange(cursor, r.localHeaderOffset))
-                }
-                val localMatch = localByName[r.name]
-                val canReuse = localMatch != null &&
-                    localMatch.second == rSpan &&
-                    localMatch.first.crc32 == r.crc32 &&
-                    localMatch.first.compSize == r.compSize &&
-                    localMatch.first.uncompSize == r.uncompSize &&
-                    localMatch.first.method == r.method &&
-                    localMatch.first.flags == r.flags &&
-                    localMatch.first.dosTime == r.dosTime &&
-                    localMatch.first.dosDate == r.dosDate &&
-                    rSpan >= 1024L
+            RandomAccessFile(installedApk, "r").use { localHeaderRaf ->
+                val hdrBuf = ByteArray(30)
+                for (i in 0 until remoteEntries.size - 1) {
+                    val r = remoteEntries[i]
+                    val nextOff = remoteEntries[i + 1].localHeaderOffset
+                    val rSpan = nextOff - r.localHeaderOffset
+                    if (r.localHeaderOffset > cursor) {
+                        rawSegments.add(Segment.RemoteRange(cursor, r.localHeaderOffset))
+                    }
+                    val localMatch = localByName[r.name]
+                    val samePayload = localMatch != null &&
+                        localMatch.first.crc32 == r.crc32 &&
+                        localMatch.first.compSize == r.compSize &&
+                        localMatch.first.uncompSize == r.uncompSize &&
+                        localMatch.first.method == r.method
 
-                if (canReuse && localMatch != null) {
-                    rawSegments.add(Segment.LocalCopy(r.localHeaderOffset, localMatch.first.localHeaderOffset, rSpan))
-                } else {
-                    rawSegments.add(Segment.RemoteRange(r.localHeaderOffset, nextOff))
+                    val exactEntryMatch = samePayload &&
+                        localMatch != null &&
+                        localMatch.second == rSpan &&
+                        localMatch.first.flags == r.flags &&
+                        localMatch.first.dosTime == r.dosTime &&
+                        localMatch.first.dosDate == r.dosDate &&
+                        rSpan >= 1024L
+
+                    if (exactEntryMatch && localMatch != null) {
+                        // Case A: Exact full-entry match — 0 network bytes needed
+                        rawSegments.add(Segment.LocalCopy(r.localHeaderOffset, localMatch.first.localHeaderOffset, rSpan))
+                    } else if (samePayload && localMatch != null && (r.flags and 0x08) == 0 && r.compSize >= 8 * 1024L) {
+                        // Case B: Payload-only match (handles zipalign extra padding & timestamp shifts!)
+                        // Download only the ~60-byte remote local header, copy megabytes of payload locally
+                        val remoteHeaderLen = rSpan - r.compSize
+                        if (remoteHeaderLen in 30L..8192L) {
+                            localHeaderRaf.seek(localMatch.first.localHeaderOffset)
+                            localHeaderRaf.readFully(hdrBuf)
+                            val localNameLen = readU16LE(hdrBuf, 26)
+                            val localExtraLen = readU16LE(hdrBuf, 28)
+                            val localPayloadStart = localMatch.first.localHeaderOffset + 30L + localNameLen + localExtraLen
+                            if (localPayloadStart + r.compSize <= installedApk.length()) {
+                                rawSegments.add(Segment.RemoteRange(r.localHeaderOffset, r.localHeaderOffset + remoteHeaderLen))
+                                rawSegments.add(Segment.LocalCopy(r.localHeaderOffset + remoteHeaderLen, localPayloadStart, r.compSize))
+                            } else {
+                                rawSegments.add(Segment.RemoteRange(r.localHeaderOffset, nextOff))
+                            }
+                        } else {
+                            rawSegments.add(Segment.RemoteRange(r.localHeaderOffset, nextOff))
+                        }
+                    } else {
+                        rawSegments.add(Segment.RemoteRange(r.localHeaderOffset, nextOff))
+                    }
+                    cursor = nextOff
                 }
-                cursor = nextOff
             }
 
+            // Last entry + APK Signing Block (everything up to cdOffset) is always downloaded
             if (cursor < cdOffset) {
                 rawSegments.add(Segment.RemoteRange(cursor, cdOffset))
             }
@@ -788,7 +823,7 @@ object SmartUpdateEngine {
         return if (idx >= 0) baseUrl.substring(0, idx + 1) + fileName else fileName
     }
 
-    private fun resolveFinalUrl(urlStr: String): String {
+    private fun resolveFinalUrlAndSize(urlStr: String): HeadResult? {
         var current = urlStr
         var redirects = 0
         while (redirects < 6) {
@@ -801,15 +836,18 @@ object SmartUpdateEngine {
             }
             val code = conn.responseCode
             val loc = conn.getHeaderField("Location")
+            val contentLen = conn.contentLengthLong
             conn.disconnect()
             if (code in 301..308 && !loc.isNullOrBlank()) {
-                current = loc
+                current = URL(URL(current), loc).toString()
                 redirects++
+            } else if (code in 200..299 && contentLen > 0L) {
+                return HeadResult(current, contentLen)
             } else {
-                break
+                return null
             }
         }
-        return current
+        return null
     }
 
     private fun openConnection(urlStr: String, rangeHeader: String? = null): HttpURLConnection {
@@ -829,7 +867,7 @@ object SmartUpdateEngine {
             if (code in 301..308) {
                 val loc = conn.getHeaderField("Location") ?: return conn
                 conn.disconnect()
-                current = loc
+                current = URL(URL(current), loc).toString()
                 redirects++
             } else {
                 return conn
