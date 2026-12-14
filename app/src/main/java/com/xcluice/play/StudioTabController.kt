@@ -79,6 +79,7 @@ object StudioTabController {
     private var fullScreenDialog: Dialog? = null
     private var dialogFrame: FrameLayout? = null
     private var mainWorkspace: LinearLayout? = null
+    private var inspectorBar: View? = null
     private var dialogScroll: ScrollView? = null
     private var activeStreamTextView: TextView? = null
     private var lastAnimatedMsgIndex = -1
@@ -142,6 +143,55 @@ object StudioTabController {
             repeatCount = ValueAnimator.INFINITE
             start()
         }
+    }
+
+    /** Temporarily reveals the background Gemini Tasks WebView so the user can dismiss any Google prompt or sign-in gate, then return to native Studio. */
+    private fun toggleBackgroundInspector(activity: Activity, isDark: Boolean, show: Boolean, onPublished: () -> Unit) {
+        val frame = dialogFrame ?: return
+        val ws = mainWorkspace ?: return
+        if (!show) {
+            inspectorBar?.let { frame.removeView(it) }
+            inspectorBar = null
+            ws.visibility = View.VISIBLE
+            refreshFullScreen(activity, isDark, onPublished)
+            return
+        }
+        if (inspectorBar != null) return
+        val d = activity.resources.displayMetrics.density
+        fun dp(v: Int) = (v * d).toInt()
+        val cCoral = if (isDark) 0xFFD97757.toInt() else 0xFFC56141.toInt()
+
+        ws.visibility = View.GONE
+        val backPill = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = GradientDrawable().apply {
+                setColor(cCoral)
+                cornerRadius = dp(20).toFloat()
+            }
+            elevation = dp(8).toFloat()
+            setPadding(dp(14), dp(9), dp(14), dp(9))
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP or Gravity.END
+            ).apply {
+                topMargin = dp(12)
+                marginEnd = dp(12)
+            }
+            addView(StudioIcons.view(activity, StudioIcons.Kind.BACK, 15, Color.WHITE))
+            addView(TextView(activity).apply {
+                text = "Back to Studio"
+                setTextColor(Color.WHITE)
+                textSize = 12.5f
+                typeface = Typeface.DEFAULT_BOLD
+                setPadding(dp(6), 0, 0, 0)
+            })
+            attachSpringPress(this)
+            setOnClickListener { toggleBackgroundInspector(activity, isDark, false, onPublished) }
+        }
+        inspectorBar = backPill
+        frame.addView(backPill)
     }
 
     fun render(
@@ -297,6 +347,7 @@ object StudioTabController {
 
         dialogFrame = frame
         mainWorkspace = workspace
+        inspectorBar = null
         fullScreenDialog = dialog
         sidebarOpen = false
 
@@ -305,6 +356,7 @@ object StudioTabController {
             fullScreenDialog = null
             dialogFrame = null
             mainWorkspace = null
+            inspectorBar = null
             dialogScroll = null
             activeStreamTextView = null
             sidebarScrim = null
@@ -647,7 +699,6 @@ object StudioTabController {
     }
 
     private fun upsertTaskStep(label: String, status: String) {
-        // Mark any prior running step done when a new distinct step arrives
         if (status == "running") {
             for (st in taskSteps) {
                 if (st.status == "running" && !st.label.equals(label, ignoreCase = true)) {
@@ -799,7 +850,7 @@ object StudioTabController {
             addView(StudioIcons.view(activity, StudioIcons.Kind.SLIDERS, 16, cMuted))
             attachSpringPress(this)
             setOnClickListener {
-                showSettingsDialog(activity, isDark) {
+                showSettingsDialog(activity, isDark, onPublished) {
                     val frame = dialogFrame
                     if (frame != null) {
                         if (StudioGeminiClient.isUsingDirectApi(activity)) {
@@ -1030,9 +1081,34 @@ object StudioTabController {
                         rightCol.addView(TextView(activity).apply {
                             text = msg.text
                             setTextColor(cRed)
-                            textSize = 14f
+                            textSize = 13.5f
                             setLineSpacing(dp(3).toFloat(), 1f)
                         })
+                        if (!useDirectApi) {
+                            val inspectBtn = LinearLayout(activity).apply {
+                                orientation = LinearLayout.HORIZONTAL
+                                gravity = Gravity.CENTER_VERTICAL
+                                background = box(cSurface, 10, cBorder)
+                                setPadding(dp(10), dp(6), dp(10), dp(6))
+                                layoutParams = LinearLayout.LayoutParams(
+                                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                                    ViewGroup.LayoutParams.WRAP_CONTENT
+                                ).apply { topMargin = dp(8) }
+                                addView(StudioIcons.view(activity, StudioIcons.Kind.TERMINAL, 13, cCoral))
+                                addView(TextView(activity).apply {
+                                    text = "Inspect Page"
+                                    setTextColor(cText)
+                                    textSize = 12f
+                                    typeface = Typeface.DEFAULT_BOLD
+                                    setPadding(dp(6), 0, 0, 0)
+                                })
+                                attachSpringPress(this)
+                                setOnClickListener {
+                                    toggleBackgroundInspector(activity, isDark, true, onPublished)
+                                }
+                            }
+                            rightCol.addView(inspectBtn)
+                        }
                     } else if (isLiveThinking) {
                         val tv = TextView(activity).apply {
                             text = StudioMarkdown.formatStreaming(msg.text, isDark, cText, cMuted, cCoral, cCodeBg)
@@ -1443,7 +1519,7 @@ object StudioTabController {
             })
             attachSpringPress(this)
             setOnClickListener {
-                showSettingsDialog(activity, isDark) { refreshFullScreen(activity, isDark, onPublished) }
+                showSettingsDialog(activity, isDark, onPublished) { refreshFullScreen(activity, isDark, onPublished) }
             }
         }
         composerFooter.addView(engineChip)
@@ -1484,7 +1560,7 @@ object StudioTabController {
         root.addView(composerWrap)
     }
 
-    private fun showSettingsDialog(activity: Activity, isDark: Boolean, onRefresh: () -> Unit) {
+    private fun showSettingsDialog(activity: Activity, isDark: Boolean, onPublished: () -> Unit, onRefresh: () -> Unit) {
         val dialog = Dialog(activity)
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
         val d = activity.resources.displayMetrics.density
@@ -1617,6 +1693,28 @@ object StudioTabController {
             }
         }
         root.addView(keyEt)
+
+        // Inspect background Gemini Tasks page (for checking Google prompts or onboarding gates)
+        if (!StudioGeminiClient.isUsingDirectApi(activity)) {
+            val inspectBgBtn = TextView(activity).apply {
+                text = "Inspect Background Gemini Tasks Page"
+                setTextColor(cText)
+                textSize = 13f
+                typeface = Typeface.DEFAULT_BOLD
+                gravity = Gravity.CENTER
+                background = box(cInput, 12, cBorder)
+                setPadding(dp(14), dp(10), dp(14), dp(10))
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = dp(10)
+                }
+                attachSpringPress(this)
+                setOnClickListener {
+                    dialog.dismiss()
+                    toggleBackgroundInspector(activity, isDark, true, onPublished)
+                }
+            }
+            root.addView(inspectBgBtn)
+        }
 
         // Google account action button
         val signedIn = StudioGeminiClient.isSignedIn(activity)

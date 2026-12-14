@@ -196,6 +196,9 @@ object StudioGeminiClient {
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
             settings.databaseEnabled = true
+            settings.useWideViewPort = true
+            settings.loadWithOverviewMode = true
+            settings.mediaPlaybackRequiresUserGesture = false
             settings.cacheMode = WebSettings.LOAD_DEFAULT
             settings.userAgentString = ua
             settings.setSupportMultipleWindows(false)
@@ -244,11 +247,12 @@ object StudioGeminiClient {
                         v?.evaluateJavascript(WARMUP_TASKS_AND_NEON_JS, null)
                         val cur = activeReq
                         if (cur != null && !cur.finished) {
-                            if (!cur.dispatched) {
-                                dispatchToBackgroundWebView(cur)
-                            } else if (cur.submitted) {
+                            if (cur.submitted) {
                                 // Page navigated after submission (e.g. /tasks -> /tasks/<id>): re-attach reply observer
                                 resumeObservingInBackgroundWebView(cur)
+                            } else {
+                                // Page finished loading or redirected before submission: (re-)dispatch prompt script cleanly
+                                dispatchToBackgroundWebView(cur)
                             }
                         }
                     }
@@ -551,11 +555,25 @@ object StudioGeminiClient {
         activeReq = req
 
         val targetUrl = if (meta.cid.startsWith("https://gemini.google.com/")) meta.cid else GEMINI_TASKS_URL
-        if (targetUrl != bgCurrentUrl && meta.cid.startsWith("https://gemini.google.com/")) {
+        val liveUrl = wv.url.orEmpty()
+
+        // If switching to a different saved task URL or page isn't on gemini.google.com yet, load first
+        if ((targetUrl != bgCurrentUrl && meta.cid.startsWith("https://gemini.google.com/")) || !liveUrl.contains("gemini.google.com")) {
             bgCurrentUrl = targetUrl
             bgPageReady = false
-            onStep("Loading saved Gemini Task", "running")
+            onStep("Loading Google Gemini Tasks...", "running")
             wv.loadUrl(targetUrl)
+            return
+        }
+
+        // If page is still mid-load, wait for onPageFinished (with a 4s fallback if progress is already complete)
+        if (!bgPageReady) {
+            onStep("Loading Google Gemini Tasks...", "running")
+            mainHandler.postDelayed({
+                if (activeReq === req && !req.dispatched && !req.finished) {
+                    dispatchToBackgroundWebView(req)
+                }
+            }, 4000L)
             return
         }
 
@@ -817,6 +835,11 @@ object StudioGeminiClient {
       try { all = node.querySelectorAll('*'); } catch(e) {}
       for (var j = 0; j < all.length; j++) {
         if (all[j].shadowRoot) walk(all[j].shadowRoot);
+        if (all[j].tagName === 'IFRAME') {
+          try {
+            if (all[j].contentDocument) walk(all[j].contentDocument);
+          } catch(e) {}
+        }
       }
     }
     walk(root || document);
@@ -1189,19 +1212,53 @@ $SHARED_REPLY_HELPERS_JS
 
   function findEditor() {
     var sels = [
-      'div.ql-editor[contenteditable="true"]',
-      'rich-textarea [contenteditable="true"]',
-      '[role="textbox"][contenteditable="true"]',
-      'div[contenteditable="true"][aria-label]',
-      'textarea'
+      'div.ql-editor[contenteditable]',
+      'rich-textarea [contenteditable]',
+      '[role="textbox"][contenteditable]',
+      '[role="textbox"]',
+      '[contenteditable="true"]',
+      '[contenteditable="plaintext-only"]',
+      'textarea',
+      'input[type="text"]'
     ];
     for (var i = 0; i < sels.length; i++) {
       var list = queryAllDeep(sels[i]);
       for (var j = 0; j < list.length; j++) {
-        if (isVisibleEl(list[j])) return list[j];
+        var el = list[j];
+        if (!el || el.disabled || el.readOnly) continue;
+        if (el.getAttribute && el.getAttribute('contenteditable') === 'false') continue;
+        if (isVisibleEl(el)) return el;
       }
     }
-    return document.querySelector('div.ql-editor, [contenteditable="true"], textarea');
+    // Fallback without strict visibility check in case CSS animation is mid-transition
+    for (var k = 0; k < 5; k++) {
+      var any = queryAllDeep(sels[k]);
+      if (any && any.length > 0) return any[0];
+    }
+    return null;
+  }
+
+  function tryOpenTasksComposerOrDismissGate() {
+    var btns = queryAllDeep('button, [role="button"], a');
+    var targets = [
+      'new task', 'create task', 'start a task', 'create a task',
+      'get started', 'continue', 'try now', 'i agree', 'accept all', 'got it'
+    ];
+    for (var i = 0; i < btns.length; i++) {
+      var b = btns[i];
+      if (!b || b.dataset && b.dataset.xcluiceAutoClicked) continue;
+      if (!isVisibleEl(b)) continue;
+      var txt = (b.innerText || b.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim().toLowerCase();
+      if (!txt || txt.length > 40) continue;
+      for (var t = 0; t < targets.length; t++) {
+        if (txt === targets[t] || txt.indexOf(targets[t]) === 0) {
+          try { if (b.dataset) b.dataset.xcluiceAutoClicked = '1'; } catch(e){}
+          try { b.click(); } catch(e){}
+          return txt;
+        }
+      }
+    }
+    return '';
   }
 
   function setEditorValue(editor, text) {
@@ -1240,8 +1297,9 @@ $SHARED_REPLY_HELPERS_JS
     if (location.href.indexOf('accounts.google.com') !== -1) return true;
     var ed = findEditor();
     if (ed) return false;
-    var links = document.querySelectorAll('a, button');
+    var links = queryAllDeep('a, button');
     for (var i = 0; i < links.length; i++) {
+      if (!isVisibleEl(links[i])) continue;
       var t = (links[i].innerText || '').trim().toLowerCase();
       if (t === 'sign in' || t === 'sign in to gemini') return true;
     }
@@ -1249,7 +1307,7 @@ $SHARED_REPLY_HELPERS_JS
   }
 
   function ensureTasksMode() {
-    var els = document.querySelectorAll('button, [role="button"], [role="tab"], a');
+    var els = queryAllDeep('button, [role="button"], [role="tab"], a');
     for (var i = 0; i < els.length; i++) {
       var t = (els[i].innerText || els[i].getAttribute('aria-label') || '').trim();
       var href = (els[i].getAttribute('href') || '');
@@ -1267,7 +1325,7 @@ $SHARED_REPLY_HELPERS_JS
 
   function ensureNeonModel(cb) {
     if (window.__xcluiceNeonLocked) { cb(); return; }
-    var btns = document.querySelectorAll('button, [role="button"]');
+    var btns = queryAllDeep('button, [role="button"]');
     var picker = null;
     for (var i = 0; i < btns.length; i++) {
       var t = (btns[i].innerText || '').trim().toLowerCase();
@@ -1285,7 +1343,7 @@ $SHARED_REPLY_HELPERS_JS
     if (!picker) { cb(); return; }
     picker.click();
     setTimeout(function() {
-      var opts = document.querySelectorAll('[role="menuitem"], [role="option"], button, [role="button"]');
+      var opts = queryAllDeep('[role="menuitem"], [role="option"], button, [role="button"]');
       var picked = false;
       for (var k = 0; k < opts.length; k++) {
         var ot = (opts[k].innerText || '').toLowerCase();
@@ -1333,7 +1391,7 @@ $SHARED_REPLY_HELPERS_JS
       if (hasSignInGate()) {
         try { window.StudioBridge.onAuthRequired(reqId); } catch(e){}
       } else {
-        try { window.StudioBridge.onError(reqId, 'Gemini Tasks input box is not ready yet. Please retry.'); } catch(e){}
+        try { window.StudioBridge.onError(reqId, 'Gemini Tasks input box not found on ' + (location.pathname || '/tasks') + '. Tap Inspect Page to check.'); } catch(e){}
       }
       return;
     }
@@ -1435,7 +1493,7 @@ $SHARED_REPLY_HELPERS_JS
 
         if (!sawActivity && elapsed > 15000) {
           stopPrev();
-          try { window.StudioBridge.onError(reqId, 'Gemini Tasks did not start the task. Make sure you are signed in and retry.'); } catch(e){}
+          try { window.StudioBridge.onError(reqId, 'Gemini Tasks did not start the task. Tap Inspect Page to verify your session.'); } catch(e){}
           return;
         }
         if (elapsed > 180000) {
@@ -1470,7 +1528,9 @@ $SHARED_REPLY_HELPERS_JS
   }
 
   var waitStart = Date.now();
+  var waitTicks = 0;
   function waitForDom() {
+    waitTicks++;
     if (hasSignInGate()) {
       try { window.StudioBridge.onAuthRequired(reqId); } catch(e){}
       return;
@@ -1485,11 +1545,25 @@ $SHARED_REPLY_HELPERS_JS
       }
       return;
     }
-    if (Date.now() - waitStart > 12000) {
-      try { window.StudioBridge.onError(reqId, 'Gemini Tasks is still loading. Please retry in a moment.'); } catch(e){}
+    // Every ~1s while waiting, auto-click "New task" / "Continue" / consent buttons if /tasks opened on a list or gate
+    if (waitTicks % 8 === 0) {
+      var clicked = tryOpenTasksComposerOrDismissGate();
+      if (clicked) {
+        bridgeStep('Opening Gemini Tasks composer...', 'running');
+      }
+    }
+    if (Date.now() - waitStart > 14000) {
+      var path = '';
+      var hint = '';
+      try {
+        path = location.pathname || location.href || '';
+        hint = ((document.body && document.body.innerText) || '').replace(/\s+/g, ' ').trim().slice(0, 72);
+      } catch(e){}
+      var detail = 'Gemini Tasks composer not ready on ' + (path || '/tasks') + (hint ? (' (' + hint + ')') : '') + '. Tap Inspect Page below to check.';
+      try { window.StudioBridge.onError(reqId, detail); } catch(e){}
       return;
     }
-    setTimeout(waitForDom, 100);
+    setTimeout(waitForDom, 125);
   }
   waitForDom();
 })();
