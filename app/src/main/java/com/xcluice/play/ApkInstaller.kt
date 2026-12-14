@@ -10,6 +10,7 @@ import android.os.Build
 import android.provider.Settings
 import java.io.File
 import java.io.FileInputStream
+import java.security.MessageDigest
 
 object ApkInstaller {
 
@@ -131,6 +132,57 @@ object ApkInstaller {
         } catch (_: PackageManager.NameNotFoundException) {
             false
         }
+    }
+
+    fun getInstalledApkFile(context: Context, packageName: String): File? {
+        return try {
+            val info = context.packageManager.getApplicationInfo(packageName, 0)
+            val path = info.publicSourceDir ?: info.sourceDir ?: return null
+            val f = File(path)
+            if (f.exists() && f.canRead() && f.length() > 0L) f else null
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun verifyApkSignature(context: Context, apkFile: File): Boolean {
+        if (!apkFile.exists() || apkFile.length() <= 0L) return false
+        return try {
+            val pm = context.packageManager
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                @Suppress("DEPRECATION")
+                val pkgInfo = pm.getPackageArchiveInfo(
+                    apkFile.absolutePath,
+                    PackageManager.GET_SIGNING_CERTIFICATES
+                ) ?: return false
+                val signers = pkgInfo.signingInfo?.apkContentsSigners
+                    ?: pkgInfo.signingInfo?.signingCertificateHistory
+                !signers.isNullOrEmpty()
+            } else {
+                @Suppress("DEPRECATION")
+                val pkgInfo = pm.getPackageArchiveInfo(
+                    apkFile.absolutePath,
+                    PackageManager.GET_SIGNATURES
+                ) ?: return false
+                @Suppress("DEPRECATION")
+                !pkgInfo.signatures.isNullOrEmpty()
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun sha256Hex(file: File): String {
+        val md = MessageDigest.getInstance("SHA-256")
+        val buf = ByteArray(32 * 1024)
+        FileInputStream(file).use { input ->
+            while (true) {
+                val n = input.read(buf)
+                if (n <= 0) break
+                md.update(buf, 0, n)
+            }
+        }
+        return md.digest().joinToString("") { "%02x".format(it) }
     }
 
     fun launchApp(context: Context, packageName: String): Boolean {

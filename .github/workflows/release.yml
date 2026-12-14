@@ -23,6 +23,7 @@ jobs:
           python3 scripts/sync_real_icons.py
           python3 scripts/sync_real_catalog.py
           python3 scripts/patch_store_ui.py
+          python3 scripts/patch_smart_update_ui.py
 
       - name: Setup JDK 17
         uses: actions/setup-java@v4
@@ -46,19 +47,46 @@ jobs:
             exit 1
           fi
 
-      - name: Prepare Release Artifact
+      - name: Prepare Release Artifact & Smart Update Delta Patch
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           APK=$(ls app/build/outputs/apk/release/*.apk | head -n 1)
           ls -lh "$APK"
           cp "$APK" XcluicePlay-release.apk
+          NEW_TAG="${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.7.0' }}"
+
+          PREV_TAG=$(curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" \
+            "https://api.github.com/repos/${{ github.repository }}/releases/latest" \
+            | python3 -c "import sys,json; print(json.load(sys.stdin).get('tag_name',''))" 2>/dev/null || true)
+
+          if [ -n "$PREV_TAG" ] && [ "$PREV_TAG" != "$NEW_TAG" ]; then
+            echo "Fetching previous release APK ($PREV_TAG) for Smart Update delta patch..."
+            if curl -fsSL -o prev-release.apk \
+              "https://github.com/${{ github.repository }}/releases/download/${PREV_TAG}/XcluicePlay-release.apk"; then
+              python3 scripts/generate_delta_patch.py \
+                --old prev-release.apk \
+                --old-tag "$PREV_TAG" \
+                --new XcluicePlay-release.apk \
+                --new-tag "$NEW_TAG" \
+                --patch-out XcluicePlay-delta.xpatch \
+                --manifest-out delta-manifest.json || true
+            fi
+          fi
+          ls -lh XcluicePlay-release.apk XcluicePlay-delta.xpatch delta-manifest.json 2>/dev/null || true
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.6.2' }}
-          name: Xcluice Play ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.6.2' }}
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.7.0' }}
+          name: Xcluice Play ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.7.0' }}
+          fail_on_unmatched_files: false
           body: |
-            - Fixed missing replies in Studio by adding a passive XMLHttpRequest stream tap (Google Wiz/Angular uses XHR, not just fetch) alongside fetch to capture raw Markdown replies as Gemini Tasks streams them
-            - Fixed DOM response extraction stopping early on empty skeleton nodes and upgraded fallback text diff to pierce Shadow DOM and same-origin iframes
-            - Improved multi-step Gemini Tasks completion timing so replies stream cleanly without cutting off early
-          files: XcluicePlay-release.apk
+            - Added Play Store-style Smart Updates (2-tier delta engine) so updating apps only downloads changed bytes instead of the full APK
+            - Tier 1 (Binary Delta Patch): CI automatically generates SHA-256-verified XPATCH01 delta patches + delta-manifest.json alongside releases
+            - Tier 2 (Zero-Server ZIP-Entry Smart Delta): Automatically works on every store app via HTTP Range requests, reusing unchanged assets/libs from the installed APK and verifying Android APK signatures before installing
+            - Live Smart Update progress shows exact bandwidth savings (e.g., saved 80%+) with automatic full-APK fallback
+          files: |
+            XcluicePlay-release.apk
+            XcluicePlay-delta.xpatch
+            delta-manifest.json

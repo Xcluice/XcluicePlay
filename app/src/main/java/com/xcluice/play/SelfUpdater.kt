@@ -31,20 +31,28 @@ object SelfUpdater {
             }
 
             Handler(Looper.getMainLooper()).post {
+                val msg = if (!info.deltaManifestUrl.isNullOrBlank()) {
+                    "Smart Update ready (downloads only changed bytes)\n\nWhat's new:\n\n${info.whatsNew}"
+                } else {
+                    "What's new:\n\n${info.whatsNew}"
+                }
                 AlertDialog.Builder(context)
                     .setTitle("Update Xcluice Play (${info.versionTag})")
-                    .setMessage("What's new:\n\n${info.whatsNew}")
+                    .setMessage(msg)
                     .setCancelable(false)
                     .setPositiveButton("Update Now") { _, _ ->
                         if (!ApkInstaller.canInstallPackages(context)) {
                             Toast.makeText(context, "Allow Xcluice Play to install updates", Toast.LENGTH_LONG).show()
                             ApkInstaller.openInstallPermissionSettings(context)
                         } else {
-                            Toast.makeText(context, "Downloading Xcluice Play ${info.versionTag}...", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(context, "Starting Smart Update ${info.versionTag}...", Toast.LENGTH_SHORT).show()
                             DownloadManagerEngine.startOrResume(
                                 context = context,
                                 appId = SELF_APP.id,
-                                downloadUrl = info.apkDownloadUrl
+                                downloadUrl = info.apkDownloadUrl,
+                                installedPackageName = context.packageName,
+                                deltaManifestUrl = info.deltaManifestUrl,
+                                releaseAssets = info.releaseAssets
                             ) { apkFile ->
                                 ApkInstaller.installApkInApp(context, SELF_APP.id, apkFile, info.versionTag)
                             }

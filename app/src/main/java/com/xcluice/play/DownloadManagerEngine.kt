@@ -1,6 +1,9 @@
 package com.xcluice.play
 
 import android.content.Context
+import android.os.Handler
+import android.os.Looper
+import android.widget.Toast
 import java.io.File
 import java.io.RandomAccessFile
 import java.net.HttpURLConnection
@@ -25,10 +28,17 @@ data class DownloadProgressState(
     val totalBytes: Long = 0L,
     val speedBytesPerSec: Long = 0L,
     val apkFile: File? = null,
-    val errorMessage: String? = null
+    val errorMessage: String? = null,
+    val isSmartUpdate: Boolean = false,
+    val fullSizeBytes: Long = 0L,
+    val savedBytes: Long = 0L,
+    val statusDetail: String? = null
 ) {
     val percent: Int
         get() = if (totalBytes > 0L) ((downloadedBytes * 100L) / totalBytes).toInt().coerceIn(0, 100) else 0
+
+    val savedPercent: Int
+        get() = if (fullSizeBytes > 0L && savedBytes > 0L) ((savedBytes * 100L) / fullSizeBytes).toInt().coerceIn(1, 99) else 0
 }
 
 object DownloadManagerEngine {
@@ -60,6 +70,9 @@ object DownloadManagerEngine {
         context: Context,
         appId: String,
         downloadUrl: String,
+        installedPackageName: String? = null,
+        deltaManifestUrl: String? = null,
+        releaseAssets: Map<String, String> = emptyMap(),
         onDownloadedReadyToInstall: (File) -> Unit
     ) {
         val current = getState(appId)
@@ -74,6 +87,15 @@ object DownloadManagerEngine {
         val partFile = File(dir, "$appId.apk.part")
         val finalFile = File(dir, "$appId.apk")
 
+        // Auto-resolve installed package & delta metadata so every Update button uses Smart Updates
+        val resolvedPkg = installedPackageName
+            ?: if (appId == "xcluice_play_self") context.packageName
+            else StoreCatalog.allApps().firstOrNull { it.id == appId }
+                ?.let { ApkInstaller.resolveInstalledPackage(context, it) }
+        val cachedRelease = StoreCatalog.getCached(appId)
+        val resolvedManifestUrl = deltaManifestUrl ?: cachedRelease?.deltaManifestUrl
+        val resolvedAssets = if (releaseAssets.isNotEmpty()) releaseAssets else (cachedRelease?.releaseAssets ?: emptyMap())
+
         updateState(
             DownloadProgressState(
                 appId = appId,
@@ -85,6 +107,58 @@ object DownloadManagerEngine {
 
         executor.execute {
             try {
+                if (!resolvedPkg.isNullOrBlank() && !partFile.exists()) {
+                    when (
+                        val smart = SmartUpdateEngine.trySmartUpdate(
+                            context = context,
+                            appId = appId,
+                            installedPackageName = resolvedPkg,
+                            remoteApkUrl = downloadUrl,
+                            deltaManifestUrl = resolvedManifestUrl,
+                            releaseAssets = resolvedAssets,
+                            outputDir = dir,
+                            finalFile = finalFile,
+                            cancelFlag = cancelFlag,
+                            emitState = { st -> updateState(st) }
+                        )
+                    ) {
+                        is SmartUpdateOutcome.Success -> {
+                            val savedPct = if (smart.fullSizeBytes > 0L) {
+                                ((smart.savedBytes * 100L) / smart.fullSizeBytes).toInt().coerceIn(1, 99)
+                            } else 0
+                            Handler(Looper.getMainLooper()).post {
+                                Toast.makeText(
+                                    context.applicationContext,
+                                    "Smart Update saved $savedPct% (${StoreCatalog.formatBytes(smart.downloadedBytes)} vs ${StoreCatalog.formatBytes(smart.fullSizeBytes)})",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                            updateState(
+                                DownloadProgressState(
+                                    appId = appId,
+                                    phase = DownloadPhase.INSTALLING,
+                                    downloadedBytes = smart.downloadedBytes,
+                                    totalBytes = smart.downloadedBytes,
+                                    apkFile = smart.apkFile,
+                                    isSmartUpdate = true,
+                                    fullSizeBytes = smart.fullSizeBytes,
+                                    savedBytes = smart.savedBytes,
+                                    statusDetail = "Installing..."
+                                )
+                            )
+                            onDownloadedReadyToInstall(smart.apkFile)
+                            return@execute
+                        }
+                        SmartUpdateOutcome.Cancelled -> {
+                            updateState(DownloadProgressState(appId, DownloadPhase.IDLE))
+                            return@execute
+                        }
+                        SmartUpdateOutcome.Fallback -> {
+                            // Fall through seamlessly to full resumable APK download
+                        }
+                    }
+                }
+
                 val existingBytes = if (partFile.exists()) partFile.length() else 0L
                 val conn = openDownloadConnection(downloadUrl, existingBytes)
                 val code = conn.responseCode
@@ -256,7 +330,7 @@ object DownloadManagerEngine {
                 connectTimeout = 15000
                 readTimeout = 20000
                 instanceFollowRedirects = false
-                setRequestProperty("User-Agent", "XcluicePlay-Android/1.4")
+                setRequestProperty("User-Agent", "XcluicePlay-Android/1.7")
                 if (rangeStart > 0L) {
                     setRequestProperty("Range", "bytes=$rangeStart-")
                 }
