@@ -55,9 +55,10 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.5.8' }}
-          name: Xcluice Play ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.5.8' }}
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.6.0' }}
+          name: Xcluice Play ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.6.0' }}
           body: |
-            - Fixed message sending in background Gemini Tasks: hands real Android View focus to the background WebView during submit and uses full Quill/Angular DOM injection (<p> + ql-blank removal + beforeinput/input + native textarea setter) so the Send button enables and submits immediately
-            - Added automatic 5-second fallback to the proven v1.5.4 in-page authenticated StreamGenerate fetch so messages never stall or hang
+            - Added full native Markdown rendering in Studio: headings, bold/italic/strikethrough, inline code, clickable links, blockquotes, bullet & numbered lists, tables, and fenced code blocks with 1-tap Copy (both live during streaming and rich multi-block on completion)
+            - Preserved Markdown structure when extracting Gemini Tasks DOM replies via HTML-to-Markdown conversion
+            - Removed the Fast Chat Bridge (StreamGenerate simple-chat fallback) so Studio runs exclusively on Google Gemini Tasks + Gemini 4 Neon
           files: XcluicePlay-release.apk

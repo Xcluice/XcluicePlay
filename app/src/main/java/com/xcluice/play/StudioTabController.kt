@@ -49,6 +49,7 @@ data class StudioTaskStep(
  * - Default: Google Gemini Tasks agent (https://gemini.google.com/tasks, formerly Spark) + Gemini 4 Neon
  *   running invisibly in a full-viewport background layer behind the opaque native UI (never showing the raw website)
  * - Optional API key: Direct Gemini 4 Neon REST API (gemini-4-neon)
+ * - Full native Markdown rendering (headings, bold/italic, inline code, links, lists, tables, blockquotes, copyable code cards)
  * - Animated slide-out Past Chats & Tasks sidebar drawer
  * - Crisp Lucide-style vector icons via StudioIcons (zero unicode) & smooth native animations everywhere
  */
@@ -799,7 +800,6 @@ object StudioTabController {
             attachSpringPress(this)
             setOnClickListener {
                 showSettingsDialog(activity, isDark) {
-                    // Re-attach or detach background host if user toggled API key
                     val frame = dialogFrame
                     if (frame != null) {
                         if (StudioGeminiClient.isUsingDirectApi(activity)) {
@@ -1026,16 +1026,24 @@ object StudioTabController {
                         orientation = LinearLayout.VERTICAL
                         layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
                     }
-                    val tv = TextView(activity).apply {
-                        text = msg.text
-                        setTextColor(if (msg.isError) cRed else cText)
-                        textSize = 14f
-                        setLineSpacing(dp(3).toFloat(), 1f)
-                    }
-                    if (isLiveThinking) activeStreamTextView = tv
-                    rightCol.addView(tv)
+                    if (msg.isError) {
+                        rightCol.addView(TextView(activity).apply {
+                            text = msg.text
+                            setTextColor(cRed)
+                            textSize = 14f
+                            setLineSpacing(dp(3).toFloat(), 1f)
+                        })
+                    } else if (isLiveThinking) {
+                        val tv = TextView(activity).apply {
+                            text = StudioMarkdown.formatStreaming(msg.text, isDark, cText, cMuted, cCoral, cCodeBg)
+                            setTextColor(cText)
+                            setLinkTextColor(cCoral)
+                            textSize = 14f
+                            setLineSpacing(dp(3).toFloat(), 1f)
+                        }
+                        activeStreamTextView = tv
+                        rightCol.addView(tv)
 
-                    if (isLiveThinking) {
                         val dotsRow = LinearLayout(activity).apply {
                             orientation = LinearLayout.HORIZONTAL
                             setPadding(0, dp(8), 0, 0)
@@ -1049,6 +1057,19 @@ object StudioTabController {
                             dotsRow.addView(dot)
                         }
                         rightCol.addView(dotsRow)
+                    } else {
+                        StudioMarkdown.renderInto(
+                            activity = activity,
+                            parent = rightCol,
+                            markdown = msg.text,
+                            isDark = isDark,
+                            textColor = cText,
+                            mutedColor = cMuted,
+                            accentColor = cCoral,
+                            surfaceColor = cSurface,
+                            codeBgColor = cCodeBg,
+                            borderColor = cBorder
+                        )
                     }
                     agentRow.addView(rightCol)
                     if (isNew) animateSlideFadeIn(agentRow, 30L, 12f)
@@ -1673,7 +1694,13 @@ object StudioTabController {
             return
         }
 
+        val cText = if (isDark) 0xFFECEAE4.toInt() else 0xFF1C1B18.toInt()
+        val cMuted = if (isDark) 0xFF8C8980.toInt() else 0xFF6B6860.toInt()
+        val cCoral = if (isDark) 0xFFD97757.toInt() else 0xFFC56141.toInt()
+        val cCodeBg = 0xFF090908.toInt()
+
         val isFollowUp = messages.isNotEmpty()
+        val buildingApp = isAppBuildPrompt(userText)
         messages.add(StudioChatMsg(isUser = true, text = userText))
         val replyMsg = StudioChatMsg(isUser = false, text = "Starting Google Gemini Task (Neon)...")
         messages.add(replyMsg)
@@ -1686,7 +1713,7 @@ object StudioTabController {
         refreshFullScreen(activity, isDark, onPublished)
 
         val pkg = StudioCloudBuilder.slugPackage(appName)
-        val promptToSend = if (isAppBuildPrompt(userText)) {
+        val promptToSend = if (buildingApp) {
             StudioCloudBuilder.buildAgentTaskPrompt(
                 appName = appName.trim().ifBlank { "Studio App" },
                 packageName = pkg,
@@ -1708,23 +1735,31 @@ object StudioTabController {
                 refreshFullScreen(activity, isDark, onPublished)
             },
             onStreamText = { partial ->
-                val display = StudioCloudBuilder.stripCodeBlocksForChat(partial)
+                val display = if (buildingApp && StudioCloudBuilder.extractKotlinCode(partial) != null) {
+                    StudioCloudBuilder.stripCodeBlocksForChat(partial)
+                } else {
+                    partial
+                }
                 replyMsg.text = display
                 val tv = activeStreamTextView
                 if (tv != null) {
-                    tv.text = display
+                    tv.text = StudioMarkdown.formatStreaming(display, isDark, cText, cMuted, cCoral, cCodeBg)
                     dialogScroll?.post { dialogScroll?.fullScroll(View.FOCUS_DOWN) }
                 }
             },
             onComplete = { fullText, newMeta ->
                 isGenerating = false
                 geminiMeta = newMeta
-                replyMsg.text = StudioCloudBuilder.stripCodeBlocksForChat(fullText)
+                val extracted = StudioCloudBuilder.extractKotlinCode(fullText)
+                replyMsg.text = if (!extracted.isNullOrBlank()) {
+                    StudioCloudBuilder.stripCodeBlocksForChat(fullText)
+                } else {
+                    fullText
+                }
                 for (st in taskSteps) {
                     if (st.status == "running") st.status = "done"
                 }
 
-                val extracted = StudioCloudBuilder.extractKotlinCode(fullText)
                 if (!extracted.isNullOrBlank()) {
                     latestCode = extracted
                     buildResult = null

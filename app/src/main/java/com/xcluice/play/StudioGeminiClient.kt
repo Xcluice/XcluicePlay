@@ -247,7 +247,7 @@ object StudioGeminiClient {
                             if (!cur.dispatched) {
                                 dispatchToBackgroundWebView(cur)
                             } else if (cur.submitted) {
-                                // Page navigated after submission (e.g. /tasks -> /tasks/<id>): re-attach reply observer!
+                                // Page navigated after submission (e.g. /tasks -> /tasks/<id>): re-attach reply observer
                                 resumeObservingInBackgroundWebView(cur)
                             }
                         }
@@ -503,10 +503,10 @@ object StudioGeminiClient {
     }
 
     /**
-     * Runs a task via:
+     * Runs a task exclusively via:
      * - Default: Background Google Gemini Tasks agent (https://gemini.google.com/tasks) + Gemini 4 Neon
-     *   with real WebView focus handoff, passive fetch stream tap, Shadow-DOM + <main> text-diff reply
-     *   extraction, and automatic observer re-attachment across /tasks -> /tasks/<id> navigations.
+     *   with real WebView focus handoff, passive fetch stream tap, DOM-to-Markdown extraction, and
+     *   automatic observer re-attachment across /tasks -> /tasks/<id> navigations.
      * - Optional API Key: Direct Gemini 4 Neon REST API (gemini-4-neon)
      */
     fun streamPrompt(
@@ -567,10 +567,7 @@ object StudioGeminiClient {
         req.dispatched = true
         val promptJson = JSONObject.quote(req.prompt)
         val reqIdJson = JSONObject.quote(req.reqId)
-        val cidJson = JSONObject.quote(if (req.meta.cid.startsWith("https://")) "" else req.meta.cid)
-        val ridJson = JSONObject.quote(req.meta.rid)
-        val rcidJson = JSONObject.quote(req.meta.rcid)
-        val js = buildRunTaskJs(reqIdJson, promptJson, cidJson, ridJson, rcidJson)
+        val js = buildRunTaskJs(reqIdJson, promptJson)
         mainHandler.post {
             try {
                 // Give bgWebView real Android View focus briefly so Chromium/Quill accepts input reliably
@@ -690,7 +687,7 @@ object StudioGeminiClient {
     private const val WARMUP_TASKS_AND_NEON_JS = """
 (function(){
   try {
-    // Install non-invasive passive fetch tap so streamed Gemini replies are always captured even if DOM tags change
+    // Passive read-only fetch observer: reads raw Markdown from Gemini Tasks' own stream without sending any chat requests
     if (!window.__xcluiceFetchHooked && typeof window.fetch === 'function') {
       window.__xcluiceFetchHooked = true;
       window.__xcluiceNetReply = '';
@@ -840,6 +837,114 @@ object StudioGeminiClient {
     return (raw || '').replace(/\r\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
   }
 
+  function domToMarkdown(root) {
+    if (!root) return '';
+    function walk(node, listDepth) {
+      if (!node) return '';
+      if (node.nodeType === 3) return node.nodeValue || '';
+      if (node.nodeType !== 1) return '';
+      var tag = (node.tagName || '').toLowerCase();
+      if (tag === 'button' || tag === 'svg' || tag === 'style' || tag === 'script' || tag === 'mat-icon') return '';
+      if (node.getAttribute && node.getAttribute('aria-hidden') === 'true') return '';
+      var cls = (node.className || '').toString().toLowerCase();
+      if (cls.indexOf('code-block-decoration') !== -1 || cls.indexOf('response-footer') !== -1 || cls.indexOf('action-button') !== -1) return '';
+
+      if (tag === 'br') return '\n';
+      if (tag === 'hr') return '\n---\n';
+
+      if (tag === 'pre') {
+        var codeEl = node.querySelector('code');
+        var lang = '';
+        if (codeEl && codeEl.className) {
+          var m = codeEl.className.toString().match(/language-([a-zA-Z0-9_+#-]+)/);
+          if (m) lang = m[1];
+        }
+        var rawCode = (codeEl ? codeEl.textContent : node.textContent) || '';
+        return '\n```' + lang + '\n' + rawCode.replace(/^\n+|\n+$/g, '') + '\n```\n';
+      }
+
+      if (tag === 'code') {
+        var cTxt = (node.textContent || '').trim();
+        return cTxt ? ('`' + cTxt + '`') : '';
+      }
+
+      if (tag === 'table') {
+        var rows = node.querySelectorAll('tr');
+        var mdRows = [];
+        for (var r = 0; r < rows.length; r++) {
+          var cells = rows[r].querySelectorAll('th, td');
+          var line = [];
+          for (var c = 0; c < cells.length; c++) {
+            line.push((cells[c].innerText || cells[c].textContent || '').replace(/\s+/g, ' ').trim());
+          }
+          if (line.length > 0) {
+            mdRows.push('| ' + line.join(' | ') + ' |');
+            if (r === 0) {
+              mdRows.push('| ' + line.map(function(){ return '---'; }).join(' | ') + ' |');
+            }
+          }
+        }
+        return mdRows.length ? ('\n' + mdRows.join('\n') + '\n') : '';
+      }
+
+      var children = '';
+      var list = node.childNodes || [];
+      for (var i = 0; i < list.length; i++) {
+        children += walk(list[i], (tag === 'ul' || tag === 'ol') ? listDepth + 1 : listDepth);
+      }
+      if (node.shadowRoot) {
+        var sList = node.shadowRoot.childNodes || [];
+        for (var s = 0; s < sList.length; s++) {
+          children += walk(sList[s], listDepth);
+        }
+      }
+
+      if (tag === 'h1') return '\n# ' + children.trim() + '\n';
+      if (tag === 'h2') return '\n## ' + children.trim() + '\n';
+      if (tag === 'h3') return '\n### ' + children.trim() + '\n';
+      if (tag === 'h4' || tag === 'h5' || tag === 'h6') return '\n#### ' + children.trim() + '\n';
+      if (tag === 'strong' || tag === 'b') {
+        var st = children.trim();
+        return st ? ('**' + st + '**') : '';
+      }
+      if (tag === 'em' || tag === 'i') {
+        var em = children.trim();
+        return em ? ('*' + em + '*') : '';
+      }
+      if (tag === 'del' || tag === 's') {
+        var dl = children.trim();
+        return dl ? ('~~' + dl + '~~') : '';
+      }
+      if (tag === 'a') {
+        var href = node.getAttribute('href') || '';
+        var lbl = children.trim();
+        if (href && href.indexOf('http') === 0 && lbl) return '[' + lbl + '](' + href + ')';
+        return lbl;
+      }
+      if (tag === 'blockquote') {
+        var bq = children.trim().split('\n').map(function(l){ return '> ' + l; }).join('\n');
+        return '\n' + bq + '\n';
+      }
+      if (tag === 'li') {
+        var pad = '';
+        for (var d = 1; d < listDepth; d++) pad += '  ';
+        var parentTag = node.parentElement ? node.parentElement.tagName.toLowerCase() : 'ul';
+        if (parentTag === 'ol') {
+          var idx = 1;
+          var prev = node.previousElementSibling;
+          while (prev) { if (prev.tagName.toLowerCase() === 'li') idx++; prev = prev.previousElementSibling; }
+          return '\n' + pad + idx + '. ' + children.trim();
+        }
+        return '\n' + pad + '- ' + children.trim();
+      }
+      if (tag === 'ul' || tag === 'ol') return '\n' + children.trim() + '\n';
+      if (tag === 'p') return '\n' + children.trim() + '\n';
+      return children;
+    }
+    var md = cleanText(walk(root, 0));
+    return md || cleanText(root.innerText || root.textContent || '');
+  }
+
   function getResponseNodes() {
     var sels = [
       'model-response .markdown',
@@ -913,25 +1018,25 @@ object StudioGeminiClient {
   }
 
   function extractLatestReply(baseCount, baseLastText, baseLines, promptNorm, sendStartedAt) {
-    // 1. Prefer passive network stream capture when available for this turn
+    // 1. Prefer passive network stream capture (already raw Markdown from Gemini Tasks)
     if (window.__xcluiceNetReply && window.__xcluiceNetUpdatedAt >= sendStartedAt) {
       var netTxt = cleanText(window.__xcluiceNetReply);
       if (netTxt && netTxt !== baseLastText) return netTxt;
     }
-    // 2. Try deep DOM + Shadow DOM response selectors
+    // 2. Deep DOM + Shadow DOM response selectors converted back to clean Markdown
     var nodes = getResponseNodes();
     if (nodes && nodes.length > 0) {
       if (nodes.length > baseCount) {
         var last = nodes[nodes.length - 1];
-        var t1 = cleanText(last.innerText || last.textContent || '');
+        var t1 = domToMarkdown(last);
         if (t1 && t1 !== promptNorm && !UI_CHROME_SKIP[t1.toLowerCase()]) return t1;
       }
-      var curLast = cleanText(nodes[nodes.length - 1].innerText || nodes[nodes.length - 1].textContent || '');
+      var curLast = domToMarkdown(nodes[nodes.length - 1]);
       if (curLast && curLast !== baseLastText && curLast !== promptNorm && !UI_CHROME_SKIP[curLast.toLowerCase()]) {
         return curLast;
       }
     }
-    // 3. Universal <main> text-diff fallback (works for any Gemini Tasks / Spark custom layout)
+    // 3. Universal <main> text-diff fallback for custom Gemini Tasks layouts
     var diff = extractDiffReply(baseLines, promptNorm);
     if (diff && diff.length >= 2) return diff;
     return '';
@@ -1053,24 +1158,17 @@ $SHARED_REPLY_HELPERS_JS
 
     private fun buildRunTaskJs(
         reqIdJson: String,
-        promptJson: String,
-        cidJson: String,
-        ridJson: String,
-        rcidJson: String
+        promptJson: String
     ): String = """
 (function(){
   var reqId = $reqIdJson;
   var promptText = $promptJson;
   var promptNorm = (promptText || '').trim();
-  var fallbackCid = $cidJson;
-  var fallbackRid = $ridJson;
-  var fallbackRcid = $rcidJson;
 
   function stopPrev() {
     if (window.__xcluicePollTimer) { clearInterval(window.__xcluicePollTimer); window.__xcluicePollTimer = null; }
     if (window.__xcluiceSendTimer) { clearInterval(window.__xcluiceSendTimer); window.__xcluiceSendTimer = null; }
     if (window.__xcluiceObserver) { try { window.__xcluiceObserver.disconnect(); } catch(e){} window.__xcluiceObserver = null; }
-    if (window.__xcluiceAbort) { try { window.__xcluiceAbort.abort(); } catch(e){} window.__xcluiceAbort = null; }
   }
 
   window.__xcluiceStopTask = function() {
@@ -1088,117 +1186,6 @@ $SHARED_REPLY_HELPERS_JS
   }
 
 $SHARED_REPLY_HELPERS_JS
-
-  // Proven v1.5.4 fast in-page StreamGenerate fetch fallback (only used if Tasks DOM fails to accept input)
-  async function runDirectInPageStreamFallback() {
-    stopPrev();
-    try {
-      var wiz = window.WIZ_global_data || {};
-      var at = wiz.SNlM0e || '';
-      var bl = wiz.cfb2h || '';
-      var sid = wiz.FdrFJe || '';
-      if (!at) {
-        var html = document.documentElement.innerHTML || '';
-        var mAt = html.match(/"SNlM0e":"([^"]+)"/);
-        var mBl = html.match(/"cfb2h":"([^"]+)"/);
-        var mSid = html.match(/"FdrFJe":"([^"]+)"/);
-        if (mAt) at = mAt[1];
-        if (mBl) bl = mBl[1];
-        if (mSid) sid = mSid[1];
-      }
-      if (!at) {
-        try { window.StudioBridge.onAuthRequired(reqId); } catch(e){}
-        return;
-      }
-      bridgeStep('Streaming via Gemini Fast Bridge', 'running');
-      var inner = [[promptText], null, [fallbackCid, fallbackRid, fallbackRcid]];
-      var freq = JSON.stringify([null, JSON.stringify(inner)]);
-      var ridNum = Math.floor(100000 + Math.random() * 800000);
-      var q = 'hl=en&_reqid=' + ridNum + '&rt=c';
-      if (bl) q += '&bl=' + encodeURIComponent(bl);
-      if (sid) q += '&f.sid=' + encodeURIComponent(sid);
-
-      var ctrl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
-      window.__xcluiceAbort = ctrl;
-      var resp = await fetch('/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate?' + q, {
-        method: 'POST',
-        credentials: 'include',
-        signal: ctrl ? ctrl.signal : undefined,
-        headers: {
-          'Content-Type': 'application/x-www-form-urlencoded;charset=utf-8',
-          'X-Same-Domain': '1'
-        },
-        body: 'at=' + encodeURIComponent(at) + '&f.req=' + encodeURIComponent(freq)
-      });
-      if (!resp.ok) {
-        try { window.StudioBridge.onError(reqId, 'Gemini returned HTTP ' + resp.status + '. Tap Sign in to refresh.'); } catch(e){}
-        return;
-      }
-      var latestText = '';
-      var newCid = fallbackCid;
-      var newRid = fallbackRid;
-      var newRcid = fallbackRcid;
-
-      function processLine(line) {
-        var t = line.trim();
-        if (!t || t === ")]}'" || /^\d+$/.test(t) || t[0] !== '[') return;
-        try {
-          var env = JSON.parse(t);
-          for (var i = 0; i < env.length; i++) {
-            var part = env[i];
-            if (!Array.isArray(part) || typeof part[2] !== 'string') continue;
-            var pj = JSON.parse(part[2]);
-            if (Array.isArray(pj[1])) {
-              if (pj[1][0]) newCid = pj[1][0];
-              if (pj[1][1]) newRid = pj[1][1];
-            }
-            var cands = pj[4];
-            if (Array.isArray(cands) && cands.length > 0 && Array.isArray(cands[0])) {
-              var c0 = cands[0];
-              if (c0[0]) newRcid = c0[0];
-              var txt = (Array.isArray(c0[1]) && typeof c0[1][0] === 'string') ? c0[1][0] : '';
-              if (txt.indexOf('googleusercontent.com/card_content/') !== -1 && Array.isArray(c0[22]) && c0[22][0]) {
-                txt = c0[22][0];
-              }
-              txt = txt.replace(/https?:\/\/googleusercontent\.com\/(?:\w+\/)+\d+\n*/g, '').trim();
-              if (txt && txt !== latestText) {
-                latestText = txt;
-                try { window.StudioBridge.onStream(reqId, latestText, location.href, document.title || ''); } catch(e){}
-              }
-            }
-          }
-        } catch(e) {}
-      }
-
-      if (resp.body && resp.body.getReader) {
-        var reader = resp.body.getReader();
-        var decoder = new TextDecoder('utf-8');
-        var buf = '';
-        while (true) {
-          var step = await reader.read();
-          if (step.done) break;
-          buf += decoder.decode(step.value, { stream: true });
-          var lines = buf.split('\n');
-          buf = lines.pop() || '';
-          for (var k = 0; k < lines.length; k++) processLine(lines[k]);
-        }
-        if (buf) processLine(buf);
-      } else {
-        var full = await resp.text();
-        var allLines = full.split('\n');
-        for (var m = 0; m < allLines.length; m++) processLine(allLines[m]);
-      }
-
-      if (latestText) {
-        try { window.StudioBridge.onComplete(reqId, latestText, location.href, document.title || '', newCid || '', newRid || '', newRcid || ''); } catch(e){}
-      } else {
-        try { window.StudioBridge.onError(reqId, 'Gemini returned an empty response. Tap Sign in to refresh.'); } catch(e){}
-      }
-    } catch(err) {
-      if (err && err.name === 'AbortError') return;
-      try { window.StudioBridge.onError(reqId, 'Gemini error: ' + (err && err.message ? err.message : String(err))); } catch(e){}
-    }
-  }
 
   function findEditor() {
     var sels = [
@@ -1346,7 +1333,7 @@ $SHARED_REPLY_HELPERS_JS
       if (hasSignInGate()) {
         try { window.StudioBridge.onAuthRequired(reqId); } catch(e){}
       } else {
-        runDirectInPageStreamFallback();
+        try { window.StudioBridge.onError(reqId, 'Gemini Tasks input box is not ready yet. Please retry.'); } catch(e){}
       }
       return;
     }
@@ -1358,7 +1345,7 @@ $SHARED_REPLY_HELPERS_JS
     var initialUrl = location.href;
     var baseNodes = getResponseNodes();
     var baseCount = baseNodes.length;
-    var baseLastText = baseCount > 0 ? cleanText(baseNodes[baseCount - 1].innerText || baseNodes[baseCount - 1].textContent || '') : '';
+    var baseLastText = baseCount > 0 ? domToMarkdown(baseNodes[baseCount - 1]) : '';
     var baseLines = collectMainTextLines();
 
     setEditorValue(editor, promptText);
@@ -1446,9 +1433,9 @@ $SHARED_REPLY_HELPERS_JS
           }
         }
 
-        // Only fall back to direct StreamGenerate if the Tasks DOM never accepted submission at all
-        if (!sawActivity && elapsed > 6000) {
-          runDirectInPageStreamFallback();
+        if (!sawActivity && elapsed > 15000) {
+          stopPrev();
+          try { window.StudioBridge.onError(reqId, 'Gemini Tasks did not start the task. Make sure you are signed in and retry.'); } catch(e){}
           return;
         }
         if (elapsed > 180000) {
@@ -1498,8 +1485,8 @@ $SHARED_REPLY_HELPERS_JS
       }
       return;
     }
-    if (Date.now() - waitStart > 4500) {
-      runDirectInPageStreamFallback();
+    if (Date.now() - waitStart > 12000) {
+      try { window.StudioBridge.onError(reqId, 'Gemini Tasks is still loading. Please retry in a moment.'); } catch(e){}
       return;
     }
     setTimeout(waitForDom, 100);
