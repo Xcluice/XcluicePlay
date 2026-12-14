@@ -20,6 +20,7 @@ PUBLIC_APPS = [
     ("digitalwellbeing", "Xcluice", "DigitalWellbeing"),
     ("custosis", "Xcluice", "Custosis"),
     ("sniptext", "Xcluice", "Klyne"),
+    ("oppocaller", "Xcluice", "OppoCaller"),
     ("blitz", "Xcluice", "Blitz"),
     ("ytgrab", "Xcluice", "Ytgrab"),
     ("secretspace", "Xcluice", "SecretSpace"),
@@ -45,17 +46,6 @@ PRIVATE_RELEASES = {
         "screenshotUrls": [],
         "releasePageUrl": "https://github.com/Xcluice/ComputeWars/releases/latest",
     },
-    "oppocaller": {
-        "versionTag": "v1.1.0",
-        "releaseName": "OppoCaller v1.1.0",
-        "whatsNew": "Polished ColorOS-style dialer UI, refined touch targets, crisp tactile haptics, circular top contact photo header, and fast A-Z contact rail.",
-        "apkDownloadUrl": "",
-        "apkFileName": "OppoCaller-v1.1.0-release.apk",
-        "apkSizeBytes": 0,
-        "publishedAt": "2026-12-03",
-        "screenshotUrls": [],
-        "releasePageUrl": "https://github.com/Xcluice/OppoCaller/releases/latest",
-    },
 }
 
 TOKEN = os.environ.get("GITHUB_TOKEN", "").strip()
@@ -63,7 +53,7 @@ TOKEN = os.environ.get("GITHUB_TOKEN", "").strip()
 def fetch_json(url):
     headers = {
         "Accept": "application/vnd.github+json",
-        "User-Agent": "XcluicePlay-CI/1.2",
+        "User-Agent": "XcluicePlay-CI/1.7",
     }
     if TOKEN:
         headers["Authorization"] = f"Bearer {TOKEN}"

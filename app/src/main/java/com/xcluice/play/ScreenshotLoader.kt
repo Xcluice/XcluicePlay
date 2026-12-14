@@ -6,12 +6,13 @@ import android.os.Handler
 import android.os.Looper
 import android.util.LruCache
 import android.widget.ImageView
+import java.io.ByteArrayOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.concurrent.Executors
 
 object ScreenshotLoader {
-    private val cache = LruCache<String, Bitmap>(40)
+    private val cache = LruCache<String, Bitmap>(64)
     private val executor = Executors.newFixedThreadPool(4)
     private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -25,18 +26,11 @@ object ScreenshotLoader {
         }
         executor.execute {
             try {
-                val conn = (URL(url).openConnection() as HttpURLConnection).apply {
-                    connectTimeout = 10000
-                    readTimeout = 12000
-                    instanceFollowRedirects = true
-                    setRequestProperty("User-Agent", "XcluicePlay-Android/1.4")
-                }
-                if (conn.responseCode in 200..299) {
-                    val bmp = conn.inputStream.use { BitmapFactory.decodeStream(it) }
-                    if (bmp != null) {
-                        cache.put(url, bmp)
-                        mainHandler.post { onLoaded(bmp) }
-                    }
+                val bytes = fetchBytesFollowingRedirects(url) ?: return@execute
+                val bmp = decodeScaledBitmap(bytes, maxDim = 1024)
+                if (bmp != null) {
+                    cache.put(url, bmp)
+                    mainHandler.post { onLoaded(bmp) }
                 }
             } catch (_: Exception) {
             }
@@ -55,5 +49,56 @@ object ScreenshotLoader {
                 target.setImageBitmap(bmp)
             }
         }
+    }
+
+    private fun fetchBytesFollowingRedirects(urlStr: String): ByteArray? {
+        var current = urlStr
+        var hops = 0
+        while (hops < 6) {
+            val conn = (URL(current).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 10000
+                readTimeout = 12000
+                instanceFollowRedirects = false
+                setRequestProperty("User-Agent", "XcluicePlay-Android/1.7")
+            }
+            val code = conn.responseCode
+            if (code in 301..308) {
+                val loc = conn.getHeaderField("Location")
+                conn.disconnect()
+                if (loc.isNullOrBlank()) return null
+                current = URL(URL(current), loc).toString()
+                hops++
+            } else if (code in 200..299) {
+                return try {
+                    val out = ByteArrayOutputStream()
+                    val buf = ByteArray(16 * 1024)
+                    conn.inputStream.use { input ->
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n == -1) break
+                            out.write(buf, 0, n)
+                        }
+                    }
+                    out.toByteArray()
+                } finally {
+                    conn.disconnect()
+                }
+            } else {
+                conn.disconnect()
+                return null
+            }
+        }
+        return null
+    }
+
+    private fun decodeScaledBitmap(bytes: ByteArray, maxDim: Int): Bitmap? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        var sample = 1
+        while (bounds.outWidth / sample > maxDim || bounds.outHeight / sample > maxDim) {
+            sample *= 2
+        }
+        val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+        return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
     }
 }

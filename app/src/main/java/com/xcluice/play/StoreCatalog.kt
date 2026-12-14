@@ -206,13 +206,12 @@ object StoreCatalog {
             developer = "Xcluice",
             repoOwner = "Xcluice",
             repoName = "OppoCaller",
-            candidatePackages = listOf("com.xcluice.oppocaller"),
+            candidatePackages = listOf("com.xcluice.phone", "com.xcluice.oppocaller"),
             tab = "apps",
             category = "Communication",
-            summary = "Pure native Kotlin & Jetpack Compose dialer with ColorOS-style transitions, haptics, and A-Z rail.",
+            summary = "Pure native Kotlin dialer with smooth transitions, tactile haptics, and fast A-Z contact rail.",
             tags = listOf("Dialer", "Contacts", "Haptics"),
-            iconRes = R.drawable.app_icon_oppocaller,
-            isPublicRelease = false
+            iconRes = R.drawable.app_icon_oppocaller
         ),
         StoreApp(
             id = "blitz",
@@ -374,7 +373,6 @@ object StoreCatalog {
                 communityApps.add(app)
                 val existing = cache[app.id]
                 val hasGitHubRepo = app.repoOwner.isNotBlank() && app.repoName.isNotBlank()
-                // Preserve an already-fetched live GitHub release if present, while updating screenshots if changed
                 if (existing != null && hasGitHubRepo && existing.releasePageUrl.contains("github.com/", ignoreCase = true) && existing.versionTag != release.versionTag) {
                     val mergedShots = if (release.screenshotUrls.isNotEmpty()) release.screenshotUrls else existing.screenshotUrls
                     cache[app.id] = existing.copy(screenshotUrls = mergedShots)
