@@ -42,7 +42,9 @@ data class LiveReleaseInfo(
     val publishedAt: String,
     val screenshotUrls: List<String>,
     val releasePageUrl: String,
-    val error: String? = null
+    val error: String? = null,
+    val deltaManifestUrl: String? = null,
+    val releaseAssets: Map<String, String> = emptyMap()
 )
 
 object StoreCatalog {
@@ -431,7 +433,6 @@ object StoreCatalog {
         if (app.isCommunityApp) {
             val cached = getCached(app.id)
             val hasGitHubRepo = app.repoOwner.isNotBlank() && app.repoName.isNotBlank()
-            // Only short-circuit for non-GitHub community apps; GitHub-linked apps auto-track latest release!
             if (cached != null && !hasGitHubRepo) {
                 onResult(cached)
                 return
@@ -510,6 +511,8 @@ object StoreCatalog {
             var apkUrl: String? = null
             var apkName: String? = null
             var apkSize = 0L
+            var deltaManifestUrl: String? = null
+            val releaseAssets = HashMap<String, String>()
             val screenshots = ArrayList<String>()
 
             val assets: JSONArray? = json.optJSONArray("assets")
@@ -518,10 +521,15 @@ object StoreCatalog {
                     val asset = assets.getJSONObject(i)
                     val aName = asset.optString("name", "")
                     val dlUrl = asset.optString("browser_download_url", "")
+                    if (aName.isNotBlank() && dlUrl.isNotBlank()) {
+                        releaseAssets[aName] = dlUrl
+                    }
                     if (aName.endsWith(".apk", ignoreCase = true) && apkUrl == null) {
                         apkUrl = dlUrl
                         apkName = aName
                         apkSize = asset.optLong("size", 0L)
+                    } else if (aName.equals("delta-manifest.json", ignoreCase = true)) {
+                        deltaManifestUrl = dlUrl
                     } else if (aName.endsWith(".png", true) || aName.endsWith(".jpg", true) || aName.endsWith(".webp", true)) {
                         screenshots.add(dlUrl)
                     }
@@ -555,7 +563,9 @@ object StoreCatalog {
                 apkSizeBytes = resolvedApkSize,
                 publishedAt = published,
                 screenshotUrls = finalScreenshots.take(6),
-                releasePageUrl = json.optString("html_url", releasePage)
+                releasePageUrl = json.optString("html_url", releasePage),
+                deltaManifestUrl = deltaManifestUrl ?: fallbackCached?.deltaManifestUrl,
+                releaseAssets = if (releaseAssets.isNotEmpty()) releaseAssets else (fallbackCached?.releaseAssets ?: emptyMap())
             )
         } catch (_: Exception) {
             return getCached(app.id)
@@ -568,7 +578,7 @@ object StoreCatalog {
             readTimeout = 12000
             instanceFollowRedirects = true
             setRequestProperty("Accept", "application/vnd.github+json")
-            setRequestProperty("User-Agent", "XcluicePlay-Android/1.4")
+            setRequestProperty("User-Agent", "XcluicePlay-Android/1.7")
         }
     }
 
