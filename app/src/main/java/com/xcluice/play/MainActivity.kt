@@ -142,7 +142,7 @@ class MainActivity : Activity() {
         StoreCatalog.preloadBundledSnapshot(this)
 
         buildShell(animateContent = true)
-        if (savedInstanceState == null) Motion.intro(rootFrame)
+        if (savedInstanceState == null) Motion.intro(rootFrame) { renderContent(animate = true) }
         DownloadManagerEngine.addListener(downloadListener)
         InstallResultReceiver.onInstallEvent = { _, success, _ ->
             mainHandler.post {

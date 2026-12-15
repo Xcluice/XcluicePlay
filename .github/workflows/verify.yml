@@ -26,3 +26,7 @@ jobs:
             grep -E "(e: |What went wrong:|error:)" build.log | head -n 30 | while IFS= read -r line; do echo "::error::$line"; done
             exit 1
           fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: XcluicePlay-v1.8.0-test
+          path: app/build/outputs/apk/release/*.apk

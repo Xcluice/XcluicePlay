@@ -148,10 +148,13 @@ object Motion {
         view.start { host.removeView(view) }
     }
 
-    fun intro(root: FrameLayout) {
+    fun intro(root: FrameLayout, onDone: () -> Unit) {
         val view = IntroView(root.context)
         root.addView(view, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
-        view.start { root.removeView(view) }
+        view.start {
+            root.removeView(view)
+            onDone()
+        }
     }
 }
 

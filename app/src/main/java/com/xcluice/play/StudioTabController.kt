@@ -546,6 +546,7 @@ object StudioTabController {
                         addView(StudioIcons.view(activity, StudioIcons.Kind.TRASH, 14, cMuted))
                         attachSpringPress(this)
                         setOnClickListener {
+                            if (s.id == currentSessionId) haltGeneration(activity)
                             StudioSessionStore.delete(activity, s.id)
                             if (s.id == currentSessionId) startNewSession(activity)
                             toggleSidebar(activity, isDark, false, onPublished)
@@ -1616,9 +1617,10 @@ object StudioTabController {
                     .translationY(-dp(30).toFloat())
                     .alpha(0f)
                     .setDuration(180L)
-                    .withEndAction { runGeminiTask(activity, txt, isDark, onPublished) }
                     .start()
                 promptDraft = ""
+                // Posted on the handler so a rebuild during the animation cannot drop the message.
+                mainHandler.postDelayed({ runGeminiTask(activity, txt, isDark, onPublished) }, 180L)
             }
         }
         composerFooter.addView(sendBtn)
