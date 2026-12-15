@@ -29,6 +29,7 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewAnimationUtils
 import android.view.ViewGroup
+import android.view.animation.AccelerateInterpolator
 import android.view.animation.DecelerateInterpolator
 import android.view.animation.OvershootInterpolator
 import android.widget.EditText
@@ -1578,7 +1579,7 @@ class MainActivity : Activity() {
                 layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                     bottomMargin = dp(10)
                 }
-                setOnClickListener { openDetail(app) }
+                setOnClickListener { openDetail(app, it) }
             }
             attachPressSpring(card, 0.98f)
             card.addView(buildAppRowCard(app, embedded = true))
@@ -2399,7 +2400,7 @@ class MainActivity : Activity() {
             layoutParams = LinearLayout.LayoutParams(dp(296), ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 marginEnd = dp(12)
             }
-            setOnClickListener { openDetail(app) }
+            setOnClickListener { openDetail(app, it) }
         }
         attachPressSpring(card, 0.97f)
 
@@ -2555,7 +2556,7 @@ class MainActivity : Activity() {
             layoutParams = LinearLayout.LayoutParams(dp(102), ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 marginEnd = dp(10)
             }
-            setOnClickListener { openDetail(app) }
+            setOnClickListener { openDetail(app, it) }
         }
         attachPressSpring(item, 0.94f)
 
@@ -2660,7 +2661,7 @@ class MainActivity : Activity() {
             gravity = Gravity.CENTER_VERTICAL
             background = rippleRounded(Color.TRANSPARENT, 12)
             setPadding(dp(4), dp(10), dp(4), dp(10))
-            setOnClickListener { openDetail(app) }
+            setOnClickListener { openDetail(app, it) }
         }
         attachPressSpring(row, 0.98f)
         row.addView(TextView(this).apply {
@@ -2792,7 +2793,7 @@ class MainActivity : Activity() {
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 bottomMargin = dp(10)
             }
-            setOnClickListener { openDetail(app) }
+            setOnClickListener { openDetail(app, it) }
         }
         attachPressSpring(wrap, 0.98f)
         wrap.addView(buildAppRowCard(app, embedded = true))
@@ -2837,7 +2838,7 @@ class MainActivity : Activity() {
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT
                 ).apply { bottomMargin = dp(10) }
-                setOnClickListener { openDetail(app) }
+                setOnClickListener { openDetail(app, it) }
             }
         }
         if (!embedded) attachPressSpring(card, 0.98f)
@@ -3014,46 +3015,105 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun openDetail(app: StoreApp) {
+    private var detailRevealX = 0
+    private var detailRevealY = 0
+    private var detailOpenedAt = 0L
+
+    private fun openDetail(app: StoreApp, anchor: View? = null) {
         activeDetailApp = app
         updateDetailWishlistIcon(app, animate = false)
         renderDetailOverlay(app)
+
+        val w = rootFrame.width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels
+        val h = rootFrame.height.takeIf { it > 0 } ?: resources.displayMetrics.heightPixels
+        if (anchor != null && anchor.isAttachedToWindow) {
+            val a = IntArray(2)
+            val r = IntArray(2)
+            anchor.getLocationInWindow(a)
+            rootFrame.getLocationInWindow(r)
+            detailRevealX = a[0] - r[0] + anchor.width / 2
+            detailRevealY = a[1] - r[1] + anchor.height / 2
+        } else {
+            detailRevealX = w / 2
+            detailRevealY = h
+        }
+        detailOpenedAt = System.currentTimeMillis()
+
         detailOverlay.animate().cancel()
-        detailOverlay.visibility = View.VISIBLE
-        detailOverlay.translationY = dp(42).toFloat()
-        detailOverlay.scaleX = 0.965f
-        detailOverlay.scaleY = 0.965f
+        detailOverlay.translationY = 0f
+        detailOverlay.scaleX = 1f
+        detailOverlay.scaleY = 1f
         detailOverlay.alpha = 0f
-        detailOverlay.animate()
-            .translationY(0f)
-            .scaleX(1f)
-            .scaleY(1f)
-            .alpha(1f)
-            .setDuration(260L)
-            .setInterpolator(DecelerateInterpolator(1.5f))
-            .start()
+        detailOverlay.visibility = View.VISIBLE
+        detailOverlay.post {
+            detailOverlay.alpha = 1f
+            try {
+                val maxR = hypot(
+                    maxOf(detailRevealX, w - detailRevealX).toDouble(),
+                    maxOf(detailRevealY, h - detailRevealY).toDouble()
+                ).toFloat()
+                ViewAnimationUtils.createCircularReveal(detailOverlay, detailRevealX, detailRevealY, 0f, maxR).apply {
+                    duration = 420L
+                    interpolator = DecelerateInterpolator(1.6f)
+                    start()
+                }
+            } catch (_: Exception) {
+                detailOverlay.alpha = 1f
+            }
+            animateDetailContent()
+        }
 
         StoreCatalog.fetchReleaseAsync(app, forceRefresh = true) {
-            mainHandler.post {
+            // Re-render only after the entrance finishes, otherwise the content flickers mid-animation.
+            val wait = (700L - (System.currentTimeMillis() - detailOpenedAt)).coerceAtLeast(0L)
+            mainHandler.postDelayed({
                 if (activeDetailApp?.id == app.id) renderDetailOverlay(app)
-            }
+            }, wait)
+        }
+    }
+
+    /** Sections rise in one after another; the first block (icon and title) springs in. */
+    private fun animateDetailContent() {
+        for (i in 0 until detailBody.childCount) {
+            val v = detailBody.getChildAt(i)
+            v.alpha = 0f
+            v.translationY = dp(26).toFloat()
+            v.animate()
+                .alpha(1f)
+                .translationY(0f)
+                .setStartDelay(140L + i * 60L)
+                .setDuration(420L)
+                .setInterpolator(if (i == 0) OvershootInterpolator(1.4f) else DecelerateInterpolator(2f))
+                .start()
         }
     }
 
     private fun closeDetail() {
         activeDetailApp = null
         detailOverlay.animate().cancel()
-        detailOverlay.animate()
-            .translationY(dp(36).toFloat())
-            .alpha(0f)
-            .setDuration(190L)
-            .setInterpolator(DecelerateInterpolator())
-            .withEndAction {
-                detailOverlay.visibility = View.GONE
-                detailOverlay.translationY = 0f
-                detailOverlay.alpha = 1f
+        val finish = {
+            detailOverlay.visibility = View.GONE
+            detailOverlay.translationY = 0f
+            detailOverlay.alpha = 1f
+        }
+        try {
+            val w = rootFrame.width
+            val h = rootFrame.height
+            val maxR = hypot(
+                maxOf(detailRevealX, w - detailRevealX).toDouble(),
+                maxOf(detailRevealY, h - detailRevealY).toDouble()
+            ).toFloat()
+            ViewAnimationUtils.createCircularReveal(detailOverlay, detailRevealX, detailRevealY, maxR, 0f).apply {
+                duration = 320L
+                interpolator = AccelerateInterpolator(1.2f)
+                addListener(object : AnimatorListenerAdapter() {
+                    override fun onAnimationEnd(animation: Animator) = finish()
+                })
+                start()
             }
-            .start()
+        } catch (_: Exception) {
+            finish()
+        }
     }
 
     private fun toggleWishlist(app: StoreApp) {
