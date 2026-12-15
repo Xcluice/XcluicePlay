@@ -1,8 +1,6 @@
 package com.xcluice.play
 
 import android.animation.LayoutTransition
-import android.animation.ObjectAnimator
-import android.animation.ValueAnimator
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.Dialog
@@ -84,6 +82,10 @@ object StudioTabController {
     private var activeStreamTextView: TextView? = null
     private var lastAnimatedMsgIndex = -1
     private var autoOpenedOnce = false
+    private var composerInput: EditText? = null
+    private var welcomeAnimated = false
+    private var lastStepCount = 0
+    private var lastFeedSize = 0
 
     // Sidebar drawer state
     private var sidebarOpen = false
@@ -105,43 +107,30 @@ object StudioTabController {
         Triple(StudioIcons.Kind.LIST_CHECK, "Plan a step-by-step workflow", "Create a concrete step-by-step launch plan for an indie Android app with zero marketing budget")
     )
 
-    @SuppressLint("ClickableViewAccessibility")
-    private fun attachSpringPress(v: View) {
-        v.setOnTouchListener { view, event ->
-            when (event.action) {
-                MotionEvent.ACTION_DOWN -> {
-                    view.animate().scaleX(0.95f).scaleY(0.95f).setDuration(85L)
-                        .setInterpolator(DecelerateInterpolator()).start()
-                }
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    view.animate().scaleX(1f).scaleY(1f).setDuration(180L)
-                        .setInterpolator(OvershootInterpolator(1.8f)).start()
-                }
-            }
-            false
-        }
-    }
+    private fun attachSpringPress(v: View) = Motion.press(v)
 
     private fun animateSlideFadeIn(v: View, delayMs: Long = 0L, dyDp: Float = 14f) {
         val d = v.resources.displayMetrics.density
         v.alpha = 0f
         v.translationY = dyDp * d
+        v.scaleX = 0.92f
+        v.scaleY = 0.92f
         v.animate()
             .alpha(1f)
             .translationY(0f)
+            .scaleX(1f)
+            .scaleY(1f)
             .setStartDelay(delayMs)
-            .setDuration(240L)
-            .setInterpolator(DecelerateInterpolator(2.0f))
+            .setDuration(420L)
+            .setInterpolator(OvershootInterpolator(1.5f))
             .start()
     }
 
     private fun startPulseAnim(v: View, delayMs: Long = 0L) {
-        ObjectAnimator.ofFloat(v, View.ALPHA, 0.28f, 1.0f).apply {
-            duration = 560L
-            startDelay = delayMs
-            repeatMode = ValueAnimator.REVERSE
-            repeatCount = ValueAnimator.INFINITE
-            start()
+        Motion.loop(v, 560L, delayMs, reverse = true) {
+            v.alpha = 0.28f + 0.72f * it
+            v.scaleX = 0.8f + 0.3f * it
+            v.scaleY = 0.8f + 0.3f * it
         }
     }
 
@@ -313,6 +302,8 @@ object StudioTabController {
             addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS)
             statusBarColor = cBg
             navigationBarColor = cBg
+            @Suppress("DEPRECATION")
+            decorView.systemUiVisibility = if (isDark) 0 else View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
         }
 
         val frame = FrameLayout(activity).apply {
@@ -352,6 +343,9 @@ object StudioTabController {
         sidebarOpen = false
 
         dialog.setOnDismissListener {
+            haltGeneration(activity)
+            composerInput = null
+            welcomeAnimated = false
             StudioGeminiClient.detachBackgroundHost()
             fullScreenDialog = null
             dialogFrame = null
@@ -564,6 +558,7 @@ object StudioTabController {
 
                     attachSpringPress(this)
                     setOnClickListener {
+                        haltGeneration(activity)
                         loadSavedSession(s)
                         if (s.meta.cid.startsWith("https://")) {
                             StudioGeminiClient.loadTaskUrl(s.meta.cid)
@@ -614,6 +609,39 @@ object StudioTabController {
             .setInterpolator(DecelerateInterpolator(2.2f)).start()
     }
 
+    /** Cancels whatever is generating and leaves the chat in a finished state. */
+    private fun haltGeneration(context: Context) {
+        if (!isGenerating) return
+        StudioGeminiClient.stopActiveTask()
+        isGenerating = false
+        for (st in taskSteps) {
+            if (st.status == "running") st.status = "error"
+        }
+        val last = messages.lastOrNull()
+        if (last != null && !last.isUser && last.text.startsWith("Starting Google Gemini Task")) {
+            last.text = "Task stopped."
+        }
+        saveCurrentSession(context)
+    }
+
+    /** Keeps the background engine in step with the API-key setting. */
+    private fun syncEngine(activity: Activity) {
+        val frame = dialogFrame ?: return
+        if (StudioGeminiClient.isUsingDirectApi(activity)) {
+            if (StudioGeminiClient.hasBackgroundHost()) {
+                haltGeneration(activity)
+                StudioGeminiClient.detachBackgroundHost()
+            }
+        } else if (!StudioGeminiClient.hasBackgroundHost()) {
+            haltGeneration(activity)
+            StudioGeminiClient.attachBackgroundHost(
+                activity,
+                frame,
+                geminiMeta.cid.ifBlank { StudioGeminiClient.GEMINI_TASKS_URL }
+            )
+        }
+    }
+
     private fun saveCurrentSession(context: Context) {
         if (messages.isEmpty()) return
         val firstUser = messages.firstOrNull { it.isUser }?.text?.trim().orEmpty()
@@ -653,7 +681,12 @@ object StudioTabController {
         taskSteps.clear()
         isGenerating = false
         isBuilding = false
+        isInstalling = false
+        activeBuildId = null
+        autoFixAttempts = 0
         showCodePreview = false
+        welcomeAnimated = false
+        restoreApiHistory(s)
         if (!s.apkDownloadUrl.isNullOrBlank()) {
             buildResult = StudioBuildResult(
                 buildId = s.buildId ?: s.id,
@@ -668,7 +701,32 @@ object StudioTabController {
         }
     }
 
+    private fun restoreApiHistory(s: StudioSavedSession) {
+        val turns = ArrayList<Pair<String, String>>()
+        var pending: String? = null
+        for (m in s.messages) {
+            if (m.isUser) {
+                pending = m.text
+            } else {
+                val question = pending
+                if (question != null && !m.isError) {
+                    turns.add("user" to question)
+                    turns.add("model" to m.text)
+                }
+                pending = null
+            }
+        }
+        val code = s.latestCode
+        if (!code.isNullOrBlank() && turns.isNotEmpty()) {
+            val last = turns.removeAt(turns.lastIndex)
+            turns.add("model" to "${last.second}\n```kotlin\n$code\n```")
+        }
+        StudioGeminiClient.restoreHistory(turns)
+    }
+
     private fun startNewSession(activity: Activity) {
+        haltGeneration(activity)
+        welcomeAnimated = false
         currentSessionId = UUID.randomUUID().toString().take(8)
         messages.clear()
         taskSteps.clear()
@@ -717,6 +775,15 @@ object StudioTabController {
 
     private fun rebuildFullScreen(activity: Activity, isDark: Boolean, onPublished: () -> Unit) {
         val root = mainWorkspace ?: return
+        val hadFocus = composerInput?.hasFocus() == true
+        val caret = composerInput?.selectionStart ?: 0
+        val oldScroll = dialogScroll
+        val oldY = oldScroll?.scrollY ?: 0
+        val oldContent = oldScroll?.getChildAt(0)
+        val wasAtBottom = oldScroll == null || oldContent == null ||
+            oldY >= oldContent.height - oldScroll.height - (48 * activity.resources.displayMetrics.density).toInt()
+        val grew = messages.size != lastFeedSize
+        lastFeedSize = messages.size
         root.removeAllViews()
         activeStreamTextView = null
 
@@ -851,18 +918,7 @@ object StudioTabController {
             attachSpringPress(this)
             setOnClickListener {
                 showSettingsDialog(activity, isDark, onPublished) {
-                    val frame = dialogFrame
-                    if (frame != null) {
-                        if (StudioGeminiClient.isUsingDirectApi(activity)) {
-                            StudioGeminiClient.detachBackgroundHost()
-                        } else {
-                            StudioGeminiClient.attachBackgroundHost(
-                                activity,
-                                frame,
-                                geminiMeta.cid.ifBlank { StudioGeminiClient.GEMINI_TASKS_URL }
-                            )
-                        }
-                    }
+                    syncEngine(activity)
                     refreshFullScreen(activity, isDark, onPublished)
                 }
             }
@@ -898,33 +954,30 @@ object StudioTabController {
                 gravity = Gravity.CENTER_HORIZONTAL
                 setPadding(dp(8), dp(20), dp(8), dp(16))
             }
-            val logoCircle = LinearLayout(activity).apply {
-                gravity = Gravity.CENTER
-                background = box(cSurface, 18, cBorder)
-                layoutParams = LinearLayout.LayoutParams(dp(54), dp(54)).apply { bottomMargin = dp(14) }
-                addView(StudioIcons.view(activity, StudioIcons.Kind.SPARKLE, 26, cCoral))
+            val animateWelcome = !welcomeAnimated
+            val hero = OrbitHeroView(activity, cText, cCoral).apply {
+                layoutParams = LinearLayout.LayoutParams(dp(128), dp(128)).apply { bottomMargin = dp(10) }
             }
-            animateSlideFadeIn(logoCircle, 0L, 12f)
-            welcomeWrap.addView(logoCircle)
+            if (animateWelcome) Motion.pop(hero)
+            welcomeWrap.addView(hero)
 
-            val h1 = TextView(activity).apply {
+            val h1 = ShimmerTextView(activity, cText, cCoral).apply {
                 text = "Gemini Tasks"
-                setTextColor(cText)
-                textSize = 22f
+                textSize = 24f
                 typeface = Typeface.DEFAULT_BOLD
                 gravity = Gravity.CENTER
             }
-            animateSlideFadeIn(h1, 35L, 12f)
+            if (animateWelcome) animateSlideFadeIn(h1, 90L, 18f)
             welcomeWrap.addView(h1)
 
             val sub = TextView(activity).apply {
-                text = "Running Google's Gemini Tasks agent (formerly Spark) on Gemini 4 Neon in the background."
                 setTextColor(cMuted)
                 textSize = 13f
                 gravity = Gravity.CENTER
                 setPadding(dp(12), dp(6), dp(12), dp(18))
             }
-            animateSlideFadeIn(sub, 70L, 10f)
+            val subText = "Running Google's Gemini Tasks agent (formerly Spark) on Gemini 4 Neon in the background."
+            if (animateWelcome) Motion.typewriter(sub, subText, 220L) else sub.text = subText
             welcomeWrap.addView(sub)
 
             if (!signedIn && !useDirectApi) {
@@ -970,7 +1023,7 @@ object StudioTabController {
                         }
                     }
                 }
-                animateSlideFadeIn(signInBanner, 90L, 12f)
+                if (animateWelcome) Motion.enter(signInBanner, 0, 180L)
                 welcomeWrap.addView(signInBanner)
             }
 
@@ -1014,9 +1067,10 @@ object StudioTabController {
                     attachSpringPress(this)
                     setOnClickListener { runGeminiTask(activity, promptText, isDark, onPublished) }
                 }
-                animateSlideFadeIn(row, 110L + idx * 55L, 14f)
+                if (animateWelcome) Motion.enter(row, idx, 260L)
                 welcomeWrap.addView(row)
             }
+            welcomeAnimated = true
             feed.addView(welcomeWrap)
         } else {
             messages.forEachIndexed { idx, msg ->
@@ -1063,10 +1117,11 @@ object StudioTabController {
                             if (msg.isError) cRed else cCoral
                         )
                         if (isLiveThinking) {
-                            ObjectAnimator.ofFloat(ico, View.ROTATION, 0f, 360f).apply {
-                                duration = 1800L
-                                repeatCount = ValueAnimator.INFINITE
-                                start()
+                            Motion.loop(ico, 1800L) {
+                                ico.rotation = it * 360f
+                                val beat = 1f + 0.25f * kotlin.math.sin(it * 4f * Math.PI).toFloat()
+                                ico.scaleX = beat
+                                ico.scaleY = beat
                             }
                         }
                         addView(ico)
@@ -1120,19 +1175,9 @@ object StudioTabController {
                         activeStreamTextView = tv
                         rightCol.addView(tv)
 
-                        val dotsRow = LinearLayout(activity).apply {
-                            orientation = LinearLayout.HORIZONTAL
-                            setPadding(0, dp(8), 0, 0)
-                        }
-                        for (k in 0 until 3) {
-                            val dot = View(activity).apply {
-                                background = circle(cCoral)
-                                layoutParams = LinearLayout.LayoutParams(dp(6), dp(6)).apply { marginEnd = dp(5) }
-                            }
-                            startPulseAnim(dot, k * 160L)
-                            dotsRow.addView(dot)
-                        }
-                        rightCol.addView(dotsRow)
+                        rightCol.addView(WaveLoaderView(activity, cCoral).apply {
+                            layoutParams = LinearLayout.LayoutParams(dp(52), dp(18)).apply { topMargin = dp(8) }
+                        })
                     } else {
                         StudioMarkdown.renderInto(
                             activity = activity,
@@ -1203,6 +1248,7 @@ object StudioTabController {
                     setPadding(dp(8), 0, 0, 0)
                 })
                 stepsCard.addView(row)
+                if (stepsCard.childCount - 2 >= lastStepCount) Motion.enter(row)
             }
             feed.addView(stepsCard)
         }
@@ -1460,11 +1506,23 @@ object StudioTabController {
             feed.addView(toolCard)
         }
 
+        lastStepCount = taskSteps.size
         scroll.addView(feed)
-        root.addView(scroll)
+        val stage = FrameLayout(activity).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+        }
+        stage.addView(ParticleFieldView(activity, cText))
+        scroll.layoutParams = FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.MATCH_PARENT
+        )
+        stage.addView(scroll)
+        root.addView(stage)
 
         if (messages.isNotEmpty()) {
-            scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
+            scroll.post {
+                if (wasAtBottom || grew) scroll.fullScroll(View.FOCUS_DOWN) else scroll.scrollTo(0, oldY)
+            }
         }
 
         // 3. PINNED BOTTOM COMPOSER (Claude Code / OpenCode style)
@@ -1519,7 +1577,10 @@ object StudioTabController {
             })
             attachSpringPress(this)
             setOnClickListener {
-                showSettingsDialog(activity, isDark, onPublished) { refreshFullScreen(activity, isDark, onPublished) }
+                showSettingsDialog(activity, isDark, onPublished) {
+                    syncEngine(activity)
+                    refreshFullScreen(activity, isDark, onPublished)
+                }
             }
         }
         composerFooter.addView(engineChip)
@@ -1540,8 +1601,7 @@ object StudioTabController {
             attachSpringPress(this)
             setOnClickListener {
                 if (isGenerating) {
-                    StudioGeminiClient.stopActiveTask()
-                    isGenerating = false
+                    haltGeneration(activity)
                     upsertTaskStep("Task stopped", "error")
                     refreshFullScreen(activity, isDark, onPublished)
                     return@setOnClickListener
@@ -1551,13 +1611,28 @@ object StudioTabController {
                     Toast.makeText(activity, "Type a task first", Toast.LENGTH_SHORT).show()
                     return@setOnClickListener
                 }
-                runGeminiTask(activity, txt, isDark, onPublished)
+                val arrow = getChildAt(0)
+                arrow.animate()
+                    .translationY(-dp(30).toFloat())
+                    .alpha(0f)
+                    .setDuration(180L)
+                    .withEndAction { runGeminiTask(activity, txt, isDark, onPublished) }
+                    .start()
+                promptDraft = ""
             }
         }
         composerFooter.addView(sendBtn)
         composerCard.addView(composerFooter)
-        composerWrap.addView(composerCard)
+        val beam = BeamFrame(activity, isGenerating, cCoral, 20f)
+        beam.addView(composerCard)
+        composerWrap.addView(beam)
         root.addView(composerWrap)
+
+        composerInput = promptEt
+        if (hadFocus) {
+            promptEt.requestFocus()
+            promptEt.setSelection(caret.coerceIn(0, promptEt.text.length))
+        }
     }
 
     private fun showSettingsDialog(activity: Activity, isDark: Boolean, onPublished: () -> Unit, onRefresh: () -> Unit) {
@@ -1781,8 +1856,11 @@ object StudioTabController {
         activity: Activity,
         userText: String,
         isDark: Boolean,
-        onPublished: () -> Unit
+        onPublished: () -> Unit,
+        isAutoFix: Boolean = false
     ) {
+        if (isGenerating) return
+        if (!isAutoFix) autoFixAttempts = 0
         if (!StudioGeminiClient.isUsingDirectApi(activity) && !StudioGeminiClient.isSignedIn(activity)) {
             promptDraft = userText
             StudioGeminiClient.showGoogleSignInDialog(activity, isDark) {
@@ -1917,6 +1995,7 @@ object StudioTabController {
         buildResult = null
         buildStatusText = "Uploading Kotlin to Xcluice Cloud Builder..."
         refreshFullScreen(activity, isDark, onPublished)
+        val sessionAtStart = currentSessionId
 
         StudioCloudBuilder.startBuild(
             context = activity,
@@ -1926,6 +2005,7 @@ object StudioTabController {
             accentColor = accentColor,
             mainActivityKt = code
         ) { res ->
+            if (sessionAtStart != currentSessionId) return@startBuild
             res.onSuccess { buildId ->
                 activeBuildId = buildId
                 buildStatusText = "Queued ($buildId)..."
@@ -1969,12 +2049,13 @@ object StudioTabController {
                             taskSteps.lastOrNull { it.status == "running" }?.status = "done"
                             saveCurrentSession(activity)
                             refreshFullScreen(activity, isDark, onPublished)
+                            dialogFrame?.let { Motion.burst(it) }
                         }
                         "failure" -> {
                             isBuilding = false
                             taskSteps.lastOrNull { it.status == "running" }?.status = "error"
                             buildStatusText = "Build failed:\n${status.errorLog ?: "Compilation error"}"
-                            if (autoFixAttempts < 1 && !status.errorLog.isNullOrBlank()) {
+                            if (autoFixAttempts < 1 && !isGenerating && !status.errorLog.isNullOrBlank()) {
                                 autoFixAttempts++
                                 upsertTaskStep("Auto-fixing compiler error with Gemini 4 Neon", "running")
                                 refreshFullScreen(activity, isDark, onPublished)
@@ -1982,7 +2063,8 @@ object StudioTabController {
                                     activity,
                                     "Fix this Kotlin Gradle compiler error and return the complete fixed MainActivity.kt:\n${status.errorLog}",
                                     isDark,
-                                    onPublished
+                                    onPublished,
+                                    isAutoFix = true
                                 )
                             } else {
                                 refreshFullScreen(activity, isDark, onPublished)

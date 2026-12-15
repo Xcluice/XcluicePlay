@@ -22,8 +22,6 @@ jobs:
         run: |
           python3 scripts/sync_real_icons.py
           python3 scripts/sync_real_catalog.py
-          python3 scripts/patch_store_ui.py
-          python3 scripts/patch_smart_update_ui.py
 
       - name: Setup JDK 17
         uses: actions/setup-java@v4
@@ -54,7 +52,7 @@ jobs:
           APK=$(ls app/build/outputs/apk/release/*.apk | head -n 1)
           ls -lh "$APK"
           cp "$APK" XcluicePlay-release.apk
-          NEW_TAG="${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.7.2' }}"
+          NEW_TAG="${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.8.0' }}"
 
           PREV_TAG=$(curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" \
             "https://api.github.com/repos/${{ github.repository }}/releases/latest" \
@@ -78,13 +76,12 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.7.2' }}
-          name: Xcluice Play ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.7.2' }}
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.8.0' }}
+          name: Xcluice Play ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.8.0' }}
           fail_on_unmatched_files: false
           body: |
-            - Fixed Smart Updates for apps without .xpatch files: GitHub Releases CDN returns HTTP 501 for suffix Range requests (bytes=-65536), so SmartUpdateEngine now resolves Content-Length via HEAD and sends explicit Range: bytes=START-END (HTTP 206)
-            - Added payload-only ZIP entry reuse so unchanged assets/libs/models are copied locally even when zipalign extra padding or Gradle build timestamps change
-            - Lowered minimum Smart Update savings threshold to 8% while keeping full Android APK signature verification
+            - New motion graphics: animated intro, 3D card entrances, orbit hero, particle backdrop, wave loader, border beam and confetti
+            - Studio fixes: stuck tasks after closing, engine not starting after changing the API key, replies landing in the wrong chat, lost keyboard focus during replies
           files: |
             XcluicePlay-release.apk
             XcluicePlay-delta.xpatch

@@ -78,6 +78,8 @@ class MainActivity : Activity() {
     private var uploadStatusText = ""
     private var uploadSourceMode = "apk" // "apk" | "link"
     private var uploadEditAppId: String? = null
+    private var uploadUpdateMode = false
+    private var uploadPreviousVersion = ""
     private var uploadName = ""
     private var uploadPackage = ""
     private var uploadVersion = "v1.0.0"
@@ -140,9 +142,11 @@ class MainActivity : Activity() {
         StoreCatalog.preloadBundledSnapshot(this)
 
         buildShell(animateContent = true)
+        if (savedInstanceState == null) Motion.intro(rootFrame)
         DownloadManagerEngine.addListener(downloadListener)
-        InstallResultReceiver.onInstallEvent = { _, _, _ ->
+        InstallResultReceiver.onInstallEvent = { _, success, _ ->
             mainHandler.post {
+                if (success) Motion.burst(rootFrame)
                 updateRealUpdateBadges()
                 renderContent(animate = false)
                 activeDetailApp?.let { renderDetailOverlay(it) }
@@ -379,7 +383,11 @@ class MainActivity : Activity() {
         activeRingsByApp[state.appId]?.forEach { (ring, darkRing) ->
             ring.bind(icon, state, darkRing)
         }
-        val text = "${state.percent}% · ${StoreCatalog.formatBytes(state.downloadedBytes)} / ${StoreCatalog.formatBytes(state.totalBytes)}"
+        val text = if (state.isSmartUpdate && state.savedPercent > 0) {
+            "Smart Update · ${state.percent}% · ${StoreCatalog.formatBytes(state.downloadedBytes)} / ${StoreCatalog.formatBytes(state.totalBytes)} (saved ${state.savedPercent}%)"
+        } else {
+            "${state.percent}% · ${StoreCatalog.formatBytes(state.downloadedBytes)} / ${StoreCatalog.formatBytes(state.totalBytes)}"
+        }
         activeStatusTextByApp[state.appId]?.forEach { tv ->
             tv.text = text
         }
@@ -497,18 +505,7 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun animateCardEnter(view: View, index: Int) {
-        val delay = (index.coerceAtMost(10) * 32L)
-        view.alpha = 0f
-        view.translationY = dp(16).toFloat()
-        view.animate()
-            .alpha(1f)
-            .translationY(0f)
-            .setStartDelay(delay)
-            .setDuration(260L)
-            .setInterpolator(DecelerateInterpolator(1.4f))
-            .start()
-    }
+    private fun animateCardEnter(view: View, index: Int) = Motion.enter(view, index)
 
     private fun popBounce(view: View) {
         view.animate().cancel()
@@ -767,8 +764,12 @@ class MainActivity : Activity() {
             setOnClickListener {
                 popBounce(this)
                 activeDetailApp?.let { app ->
-                    val url = StoreCatalog.getCached(app.id)?.releasePageUrl
-                        ?: "https://github.com/${app.repoOwner}/${app.repoName}/releases/latest"
+                    val cachedUrl = StoreCatalog.getCached(app.id)?.releasePageUrl
+                    val url = when {
+                        app.isCommunityApp -> "https://xcluice.vercel.app/app/${app.id}"
+                        !cachedUrl.isNullOrBlank() && !cachedUrl.contains("supabase.co", ignoreCase = true) -> cachedUrl
+                        else -> "https://github.com/${app.repoOwner}/${app.repoName}/releases/latest"
+                    }
                     val share = Intent(Intent.ACTION_SEND).apply {
                         type = "text/plain"
                         putExtra(Intent.EXTRA_TEXT, "${app.name} by ${app.developer} — $url")
@@ -910,7 +911,7 @@ class MainActivity : Activity() {
         val dev = DeveloperServerClient.getCurrentDeveloper(this)
         val tabs = when (primaryTab) {
             "games" -> listOf("For you", "Top charts", "Action", "Strategy")
-            "me" -> if (dev != null) listOf("Console", "My Apps", "Edit Profile") else listOf("Developer Account")
+            "me" -> if (dev != null) listOf("Console", "My Apps", "Studio", "Edit Profile") else listOf("Developer Account", "Studio")
             "manage" -> listOf("Updates", "Installed", "Wishlist")
             else -> listOf("For you", "Top charts", "Productivity", "Tools", "Communication", "Personalization")
         }
@@ -960,14 +961,17 @@ class MainActivity : Activity() {
         bottomNavContainer.removeAllViews()
         val realUpdates = getRealUpdatesList().size
 
+        class NavTabItem(val id: String, val label: String, val outlineRes: Int, val filledRes: Int)
         val items = listOf(
-            Triple("games", "Games", R.drawable.ic_nav_games),
-            Triple("apps", "Apps", R.drawable.ic_nav_apps),
-            Triple("me", "Me", R.drawable.ic_nav_me),
-            Triple("manage", "Manage", R.drawable.ic_nav_manage)
+            NavTabItem("games", "Games", R.drawable.ic_nav_games, R.drawable.ic_nav_games_filled),
+            NavTabItem("apps", "Apps", R.drawable.ic_nav_apps, R.drawable.ic_nav_apps_filled),
+            NavTabItem("me", "Me", R.drawable.ic_nav_me, R.drawable.ic_nav_me_filled),
+            NavTabItem("manage", "Manage", R.drawable.ic_nav_manage, R.drawable.ic_nav_manage_filled)
         )
 
-        items.forEach { (id, label, iconRes) ->
+        items.forEach { item ->
+            val id = item.id
+            val label = item.label
             val active = (id == primaryTab)
             val col = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
@@ -986,7 +990,7 @@ class MainActivity : Activity() {
             }
 
             val pillFrame = FrameLayout(this).apply {
-                layoutParams = LinearLayout.LayoutParams(dp(58), dp(32)).apply {
+                layoutParams = LinearLayout.LayoutParams(dp(64), dp(32)).apply {
                     gravity = Gravity.CENTER_HORIZONTAL
                 }
             }
@@ -1008,9 +1012,10 @@ class MainActivity : Activity() {
                 pillFrame.addView(pillBg)
             }
             pillFrame.addView(ImageView(this).apply {
-                setImageResource(iconRes)
+                setImageResource(if (active) item.filledRes else item.outlineRes)
                 setColorFilter(if (active) cNavPillText() else cSubText())
-                layoutParams = FrameLayout.LayoutParams(dp(21), dp(21), Gravity.CENTER)
+                layoutParams = FrameLayout.LayoutParams(dp(22), dp(22), Gravity.CENTER)
+                if (active && animatePill) Motion.jump(this)
             })
             if (id == "manage" && realUpdates > 0) {
                 pillFrame.addView(TextView(this).apply {
@@ -1032,7 +1037,7 @@ class MainActivity : Activity() {
                 text = label
                 textSize = 11.5f
                 typeface = if (active) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
-                setTextColor(if (active) cText() else cSubText())
+                setTextColor(if (active) (if (isDark) cNavPillText() else cText()) else cSubText())
                 gravity = Gravity.CENTER
                 setPadding(0, dp(3), 0, 0)
                 layoutParams = LinearLayout.LayoutParams(
@@ -1109,6 +1114,24 @@ class MainActivity : Activity() {
     // ==================== ME TAB (DEVELOPER ACCOUNT & APP PUBLISHER) ====================
 
     private fun renderMeView(animate: Boolean) {
+        if (subTab == "Studio") {
+            StudioTabController.render(
+                activity = this,
+                container = contentContainer,
+                isDark = isDark,
+                onRefreshUi = { renderContent(animate = false) },
+                onPublished = {
+                    DeveloperServerClient.fetchCommunityCatalog {
+                        updateRealUpdateBadges()
+                        subTab = "My Apps"
+                        renderSubTabs()
+                        renderContent(animate = true)
+                    }
+                }
+            )
+            return
+        }
+
         val dev = DeveloperServerClient.getCurrentDeveloper(this)
         if (dev == null) {
             renderDeveloperAuthView(animate)
@@ -1532,6 +1555,20 @@ class MainActivity : Activity() {
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             })
 
+            val updateBtn = TextView(this).apply {
+                text = "Update"
+                setTextColor(Color.WHITE)
+                textSize = 12f
+                typeface = Typeface.DEFAULT_BOLD
+                background = rippleRounded(cPlayGreen(), 14)
+                setPadding(dp(12), dp(6), dp(12), dp(6))
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    marginEnd = dp(8)
+                }
+                setOnClickListener { openUploadSheet(app, isReleaseUpdate = true) }
+            }
+            bar.addView(updateBtn)
+
             val editBtn = TextView(this).apply {
                 text = "Edit"
                 setTextColor(cPlayGreen())
@@ -1542,7 +1579,7 @@ class MainActivity : Activity() {
                 layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                     marginEnd = dp(8)
                 }
-                setOnClickListener { openUploadSheet(app) }
+                setOnClickListener { openUploadSheet(app, isReleaseUpdate = false) }
             }
             bar.addView(editBtn)
 
@@ -1681,7 +1718,7 @@ class MainActivity : Activity() {
 
     // ==================== UPLOAD APP OVERLAY SHEET ====================
 
-    private fun openUploadSheet(editingApp: StoreApp?) {
+    private fun openUploadSheet(editingApp: StoreApp?, isReleaseUpdate: Boolean = false) {
         uploadSheetOpen = true
         uploadBusy = false
         uploadStatusText = ""
@@ -1694,13 +1731,15 @@ class MainActivity : Activity() {
         if (editingApp != null) {
             val live = StoreCatalog.getCached(editingApp.id)
             uploadEditAppId = editingApp.id
+            uploadUpdateMode = isReleaseUpdate
+            uploadPreviousVersion = live?.versionTag ?: "v1.0.0"
             uploadName = editingApp.name
             uploadPackage = editingApp.candidatePackages.firstOrNull() ?: ""
             uploadVersion = live?.versionTag ?: "v1.0.0"
             uploadTab = editingApp.tab
             uploadCategory = editingApp.category
             uploadSummary = editingApp.summary
-            uploadWhatsNew = live?.whatsNew ?: ""
+            uploadWhatsNew = if (isReleaseUpdate) "" else (live?.whatsNew ?: "")
             uploadExistingIconUrl = editingApp.remoteIconUrl ?: ""
             uploadExistingShotUrls.addAll(live?.screenshotUrls.orEmpty())
             uploadExternalLink = when {
@@ -1708,9 +1747,11 @@ class MainActivity : Activity() {
                 !live?.apkDownloadUrl.isNullOrBlank() -> live?.apkDownloadUrl ?: ""
                 else -> ""
             }
-            uploadSourceMode = if (uploadExternalLink.isNotBlank()) "link" else "apk"
+            uploadSourceMode = if (isReleaseUpdate) "apk" else if (uploadExternalLink.isNotBlank()) "link" else "apk"
         } else {
             uploadEditAppId = null
+            uploadUpdateMode = false
+            uploadPreviousVersion = ""
             uploadName = ""
             uploadPackage = ""
             uploadVersion = "v1.0.0"
@@ -1756,6 +1797,30 @@ class MainActivity : Activity() {
 
     private fun renderUploadOverlay() {
         uploadBody.removeAllViews()
+
+        if (uploadUpdateMode) {
+            val banner = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                background = roundedBg(cPlayTonal(), 14)
+                setPadding(dp(14), dp(12), dp(14), dp(12))
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = dp(12)
+                }
+            }
+            banner.addView(TextView(this).apply {
+                text = "Push Update · $uploadName"
+                setTextColor(cPlayTonalText())
+                textSize = 14f
+                typeface = Typeface.DEFAULT_BOLD
+            })
+            banner.addView(TextView(this).apply {
+                text = "Current live: $uploadPreviousVersion  →  New: $uploadVersion\nPick the new .apk below; the old release file on the server is deleted automatically."
+                setTextColor(cText())
+                textSize = 12f
+                setPadding(0, dp(4), 0, 0)
+            })
+            uploadBody.addView(banner)
+        }
 
         // Source Mode Toggle: Upload APK from Phone | GitHub / Direct URL
         val modeRow = LinearLayout(this).apply {
@@ -2022,7 +2087,7 @@ class MainActivity : Activity() {
         }
 
         val publishBtn = TextView(this).apply {
-            text = if (uploadBusy) uploadStatusText.ifBlank { "Publishing..." } else if (uploadEditAppId != null) "Save & Update Listing" else "Publish to Xcluice Play"
+            text = if (uploadBusy) uploadStatusText.ifBlank { "Publishing..." } else if (uploadUpdateMode) "Publish Update & Replace Old Release" else if (uploadEditAppId != null) "Save & Update Listing" else "Publish to Xcluice Play"
             setTextColor(Color.WHITE)
             textSize = 14.5f
             typeface = Typeface.DEFAULT_BOLD
@@ -2042,6 +2107,10 @@ class MainActivity : Activity() {
         if (uploadBusy) return
         if (uploadName.trim().isBlank()) {
             Toast.makeText(this, "Enter an app name", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (uploadUpdateMode && uploadSourceMode == "apk" && uploadStagedApk == null) {
+            Toast.makeText(this, "Choose the new .apk file from your phone to publish this update", Toast.LENGTH_SHORT).show()
             return
         }
         if (uploadSourceMode == "apk" && uploadStagedApk == null && uploadExternalLink.isBlank()) {
@@ -2084,7 +2153,8 @@ class MainActivity : Activity() {
             onResult = { res ->
                 uploadBusy = false
                 res.onSuccess {
-                    Toast.makeText(this, "${uploadName.trim()} published live to Xcluice Play!", Toast.LENGTH_LONG).show()
+                    Toast.makeText(this, if (uploadUpdateMode) "${uploadName.trim()} updated to $uploadVersion (old release removed)!" else "${uploadName.trim()} published live to Xcluice Play!", Toast.LENGTH_LONG).show()
+                    Motion.burst(rootFrame)
                     closeUploadSheet()
                     DeveloperServerClient.fetchCommunityCatalog {
                         updateRealUpdateBadges()
@@ -2181,7 +2251,7 @@ class MainActivity : Activity() {
         var animIdx = 0
         val all = StoreCatalog.allApps()
 
-        val featured = StoreCatalog.APPS.filter { it.featured && (primaryTab != "games" || it.tab == "games") }
+        val featured = StoreCatalog.APPS.filter { it.featured && it.tab == primaryTab }
         contentContainer.addView(sectionHeader(
             if (primaryTab == "games") "Featured Xcluice Games" else "Spotlight Releases",
             "Swipe"
@@ -2200,7 +2270,7 @@ class MainActivity : Activity() {
         contentContainer.addView(heroScroll)
 
         // Community Developer Releases Shelf (appears live whenever any developer uploads an app!)
-        val community = StoreCatalog.communityApps.filter { primaryTab != "games" || it.tab == "games" }
+        val community = StoreCatalog.communityApps.filter { it.tab == primaryTab }
         if (community.isNotEmpty()) {
             contentContainer.addView(sectionHeader(
                 "Developer Releases",
@@ -2242,24 +2312,17 @@ class MainActivity : Activity() {
         contentContainer.addView(shelfScroll)
 
         if (primaryTab == "apps") {
-            val gamesList = all.filter { it.tab == "games" }
-            contentContainer.addView(sectionHeader("Xcluice Games", "Tap any game for screenshots, What's New & direct install"))
-            gamesList.forEach { app ->
+            val appsOnly = all.filter { it.tab == "apps" }
+            contentContainer.addView(sectionHeader("All Android Apps (${appsOnly.size})", "Every signed app on Xcluice Play"))
+            appsOnly.forEach { app ->
                 val row = buildAppRowCard(app)
                 if (animate) animateCardEnter(row, animIdx++)
                 contentContainer.addView(row)
             }
-
-            contentContainer.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(1, dp(8)) })
-            contentContainer.addView(sectionHeader("All Android Apps (${all.size})", "Every signed APK on Xcluice Play"))
-            all.forEach { app ->
-                val row = buildAppRowCard(app)
-                contentContainer.addView(row)
-            }
         } else {
-            val utilsList = all.filter { it.tab == "apps" }.take(8)
-            contentContainer.addView(sectionHeader("Essential Xcluice Utilities", "Tap any app for screenshots, What's New & direct install"))
-            utilsList.forEach { app ->
+            val gamesOnly = all.filter { it.tab == "games" }
+            contentContainer.addView(sectionHeader("All Xcluice Games (${gamesOnly.size})", "Tap any game for screenshots, What's New & direct install"))
+            gamesOnly.forEach { app ->
                 val row = buildAppRowCard(app)
                 if (animate) animateCardEnter(row, animIdx++)
                 contentContainer.addView(row)
@@ -2491,8 +2554,14 @@ class MainActivity : Activity() {
     }
 
     private fun renderTopChartsView(animate: Boolean) {
-        val all = StoreCatalog.allApps()
-        val filters = listOf("All", "Games", "Productivity", "Tools", "Communication", "Personalization")
+        val tabApps = StoreCatalog.allApps().filter { it.tab == primaryTab }
+        val filters = if (primaryTab == "games") {
+            listOf("All", "Action", "Strategy")
+        } else {
+            listOf("All", "Productivity", "Tools", "Communication", "Personalization")
+        }
+        if (!filters.contains(chartFilter)) chartFilter = "All"
+
         val chipScroll = HorizontalScrollView(this).apply {
             isHorizontalScrollBarEnabled = false
             setPadding(0, 0, 0, dp(12))
@@ -2523,11 +2592,7 @@ class MainActivity : Activity() {
         chipScroll.addView(chipRow)
         contentContainer.addView(chipScroll)
 
-        val list = when (chartFilter) {
-            "All" -> if (primaryTab == "games") all.filter { it.tab == "games" } + all.filter { it.tab != "games" } else all
-            "Games" -> all.filter { it.tab == "games" }
-            else -> all.filter { it.category == chartFilter }
-        }
+        val list = if (chartFilter == "All") tabApps else tabApps.filter { it.category == chartFilter }
 
         list.forEachIndexed { idx, app ->
             val row = buildChartRankRow(idx + 1, app)
@@ -2791,8 +2856,12 @@ class MainActivity : Activity() {
         })
 
         val statusLine = when (dlState.phase) {
-            DownloadPhase.PENDING -> "Connecting..."
-            DownloadPhase.DOWNLOADING -> "${dlState.percent}% · ${StoreCatalog.formatBytes(dlState.downloadedBytes)} / ${StoreCatalog.formatBytes(dlState.totalBytes)}"
+            DownloadPhase.PENDING -> dlState.statusDetail ?: "Connecting..."
+            DownloadPhase.DOWNLOADING -> if (dlState.isSmartUpdate && dlState.savedPercent > 0) {
+                "Smart Update · ${dlState.percent}% · ${StoreCatalog.formatBytes(dlState.downloadedBytes)} / ${StoreCatalog.formatBytes(dlState.totalBytes)} (saved ${dlState.savedPercent}%)"
+            } else {
+                "${dlState.percent}% · ${StoreCatalog.formatBytes(dlState.downloadedBytes)} / ${StoreCatalog.formatBytes(dlState.totalBytes)}"
+            }
             DownloadPhase.PAUSED -> "Paused (${dlState.percent}%)"
             DownloadPhase.INSTALLING -> "Installing..."
             DownloadPhase.ERROR -> dlState.errorMessage ?: "Download error"
@@ -3072,8 +3141,12 @@ class MainActivity : Activity() {
         if (dlState.phase != DownloadPhase.IDLE) {
             val teleTv = TextView(this).apply {
                 text = when (dlState.phase) {
-                    DownloadPhase.PENDING -> "Connecting..."
-                    DownloadPhase.DOWNLOADING -> "Downloading ${dlState.percent}% (${StoreCatalog.formatBytes(dlState.downloadedBytes)} / ${StoreCatalog.formatBytes(dlState.totalBytes)}) · ${StoreCatalog.formatBytes(dlState.speedBytesPerSec)}/s"
+                    DownloadPhase.PENDING -> dlState.statusDetail ?: "Connecting..."
+                    DownloadPhase.DOWNLOADING -> if (dlState.isSmartUpdate && dlState.savedPercent > 0) {
+                        "Smart Update ${dlState.percent}% (${StoreCatalog.formatBytes(dlState.downloadedBytes)} / ${StoreCatalog.formatBytes(dlState.totalBytes)} · saved ${dlState.savedPercent}%) · ${StoreCatalog.formatBytes(dlState.speedBytesPerSec)}/s"
+                    } else {
+                        "Downloading ${dlState.percent}% (${StoreCatalog.formatBytes(dlState.downloadedBytes)} / ${StoreCatalog.formatBytes(dlState.totalBytes)}) · ${StoreCatalog.formatBytes(dlState.speedBytesPerSec)}/s"
+                    }
                     DownloadPhase.PAUSED -> "Paused at ${dlState.percent}% (${StoreCatalog.formatBytes(dlState.downloadedBytes)} saved)"
                     DownloadPhase.INSTALLING -> "Opening Android package installer..."
                     DownloadPhase.ERROR -> "Error: ${dlState.errorMessage}"

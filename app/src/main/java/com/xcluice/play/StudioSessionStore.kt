@@ -59,7 +59,8 @@ object StudioSessionStore {
                         meta = StudioGeminiMeta(
                             cid = o.optString("cid", ""),
                             rid = o.optString("rid", ""),
-                            rcid = o.optString("rcid", "")
+                            rcid = o.optString("rcid", ""),
+                            contextToken = o.optString("ctx", "")
                         ),
                         latestCode = o.optString("code", "").ifBlank { null },
                         apkDownloadUrl = o.optString("apkUrl", "").ifBlank { null },
@@ -111,6 +112,7 @@ object StudioSessionStore {
                 put("cid", s.meta.cid)
                 put("rid", s.meta.rid)
                 put("rcid", s.meta.rcid)
+                put("ctx", s.meta.contextToken)
                 put("code", s.latestCode.orEmpty())
                 put("apkUrl", s.apkDownloadUrl.orEmpty())
                 put("apkSize", s.apkSizeBytes)

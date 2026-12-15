@@ -48,7 +48,12 @@ object StudioGeminiClient {
     private const val SIGN_IN_URL =
         "https://accounts.google.com/ServiceLogin?continue=https%3A%2F%2Fgemini.google.com%2Ftasks&hl=en"
 
-    private val executor = Executors.newSingleThreadExecutor()
+    // Cached pool so a stopped request that is still waiting on the network never blocks the next one.
+    private val executor = Executors.newCachedThreadPool()
+
+    // Bumped on every stop; direct-API replies from an older generation are dropped.
+    @Volatile
+    private var apiGeneration = 0
     private val mainHandler = Handler(Looper.getMainLooper())
 
     // Multi-turn history for optional direct gemini-4-neon API mode
@@ -71,6 +76,7 @@ object StudioGeminiClient {
         val onError: (String) -> Unit,
         var dispatched: Boolean = false,
         var submitted: Boolean = false,
+        var alive: Boolean = false,
         var finished: Boolean = false
     )
 
@@ -281,7 +287,16 @@ object StudioGeminiClient {
         }
     }
 
+    fun hasBackgroundHost(): Boolean = bgWebView != null
+
+    /** Rebuilds the direct-API conversation when a saved chat is reopened. */
+    fun restoreHistory(turns: List<Pair<String, String>>) {
+        apiHistory.clear()
+        apiHistory.addAll(turns)
+    }
+
     fun stopActiveTask() {
+        apiGeneration++
         val cur = activeReq
         if (cur != null) {
             cur.finished = true
@@ -305,6 +320,7 @@ object StudioGeminiClient {
                 val cur = activeReq ?: return@post
                 if (cur.reqId != reqId || cur.finished) return@post
                 cur.submitted = true
+                cur.alive = true
                 if (url.startsWith("https://gemini.google.com/")) {
                     bgCurrentUrl = url
                 }
@@ -316,6 +332,7 @@ object StudioGeminiClient {
             mainHandler.post {
                 val cur = activeReq ?: return@post
                 if (cur.reqId != reqId || cur.finished) return@post
+                cur.alive = true
                 val clean = label.trim()
                 if (clean.isNotEmpty()) cur.onStep(clean, status)
             }
@@ -327,6 +344,7 @@ object StudioGeminiClient {
                 val cur = activeReq ?: return@post
                 if (cur.reqId != reqId || cur.finished) return@post
                 cur.submitted = true
+                cur.alive = true
                 if (url.startsWith("https://gemini.google.com/")) {
                     bgCurrentUrl = url
                 }
@@ -554,6 +572,16 @@ object StudioGeminiClient {
         )
         activeReq = req
 
+        // Without this, a page that never loads leaves the task spinning forever.
+        mainHandler.postDelayed({
+            if (activeReq === req && !req.alive && !req.finished) {
+                req.finished = true
+                activeReq = null
+                bgPageReady = false
+                req.onError("Gemini Tasks did not respond. Check your internet connection and try again.")
+            }
+        }, 45_000L)
+
         val targetUrl = if (meta.cid.startsWith("https://gemini.google.com/")) meta.cid else GEMINI_TASKS_URL
         val liveUrl = wv.url.orEmpty()
 
@@ -630,12 +658,17 @@ object StudioGeminiClient {
         onComplete: (String, StudioGeminiMeta) -> Unit,
         onError: (String) -> Unit
     ) {
-        mainHandler.post { onStep("Running Gemini 4 Neon API", "running") }
+        val generation = ++apiGeneration
+        fun deliver(block: () -> Unit) {
+            mainHandler.post { if (generation == apiGeneration) block() }
+        }
+        val history = ArrayList(apiHistory)
+        deliver { onStep("Running Gemini 4 Neon API", "running") }
         executor.execute {
             var conn: HttpURLConnection? = null
             try {
                 val contents = JSONArray()
-                for ((role, msg) in apiHistory) {
+                for ((role, msg) in history) {
                     contents.put(JSONObject().apply {
                         put("role", role)
                         put("parts", JSONArray().put(JSONObject().put("text", msg)))
@@ -648,13 +681,14 @@ object StudioGeminiClient {
                 val body = JSONObject().put("contents", contents).toString()
 
                 val endpoint =
-                    "https://generativelanguage.googleapis.com/v1beta/models/$NEON_MODEL_ID:generateContent?key=$apiKey"
+                    "https://generativelanguage.googleapis.com/v1beta/models/$NEON_MODEL_ID:generateContent"
                 conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
                     requestMethod = "POST"
                     doOutput = true
                     connectTimeout = 20_000
                     readTimeout = 120_000
                     setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                    setRequestProperty("x-goog-api-key", apiKey)
                 }
                 OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use {
                     it.write(body)
@@ -669,7 +703,7 @@ object StudioGeminiClient {
                     } catch (_: Exception) {
                         null
                     }
-                    mainHandler.post { onError(errMsg ?: "Gemini 4 Neon API returned HTTP $code") }
+                    deliver { onError(errMsg ?: "Gemini 4 Neon API returned HTTP $code") }
                     return@execute
                 }
                 val json = JSONObject(raw)
@@ -680,22 +714,23 @@ object StudioGeminiClient {
                 val sb = StringBuilder()
                 if (parts != null) {
                     for (i in 0 until parts.length()) {
-                        sb.append(parts.optJSONObject(i)?.optString("text", "").orEmpty())
+                        val part = parts.optJSONObject(i) ?: continue
+                        if (!part.optBoolean("thought", false)) sb.append(part.optString("text", ""))
                     }
                 }
                 val reply = sb.toString().trim()
                 if (reply.isBlank()) {
-                    mainHandler.post { onError("Gemini 4 Neon returned an empty response.") }
+                    deliver { onError("Gemini 4 Neon returned an empty response.") }
                     return@execute
                 }
-                apiHistory.add("user" to prompt)
-                apiHistory.add("model" to reply)
-                mainHandler.post {
+                deliver {
+                    apiHistory.add("user" to prompt)
+                    apiHistory.add("model" to reply)
                     onStreamText(reply)
                     onComplete(reply, StudioGeminiMeta())
                 }
             } catch (e: Exception) {
-                mainHandler.post { onError(e.message ?: "Network error reaching Gemini 4 Neon API") }
+                deliver { onError(e.message ?: "Network error reaching Gemini 4 Neon API") }
             } finally {
                 conn?.disconnect()
             }
