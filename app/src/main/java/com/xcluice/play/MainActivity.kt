@@ -162,6 +162,53 @@ class MainActivity : Activity() {
         }
 
         SelfUpdater.checkForSelfUpdate(this)
+        handleDeepLink(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleDeepLink(intent)
+    }
+
+    /** Opens the app page for links like xcluice.vercel.app/app/<id> or xcluice.com/io/<name>. */
+    private fun handleDeepLink(intent: Intent?, retried: Boolean = false) {
+        val uri = intent?.data ?: return
+        if (intent.action != Intent.ACTION_VIEW) return
+        val key = uri.pathSegments.lastOrNull()?.lowercase()?.trim().orEmpty()
+        val isRoot = uri.pathSegments.isEmpty() || key in setOf("app", "apps", "io", "play", "store", "games")
+        if (isRoot) {
+            if (key == "games") {
+                primaryTab = "games"
+                subTab = "For you"
+                renderSubTabs()
+                renderBottomNav(animatePill = true)
+                renderContent(animate = true)
+            }
+            return
+        }
+        fun norm(v: String) = v.lowercase().replace(Regex("[^a-z0-9.]"), "")
+        val wanted = norm(key)
+        val match = StoreCatalog.allApps().firstOrNull { a ->
+            norm(a.id) == wanted || norm(a.name) == wanted || norm(a.repoName) == wanted ||
+                a.candidatePackages.any { norm(it) == wanted }
+        }
+        if (match != null) {
+            intent.data = null
+            mainHandler.post { openDetail(match) }
+        } else if (!retried) {
+            // Community apps load from the server, so wait for them once before giving up.
+            DeveloperServerClient.fetchCommunityCatalog {
+                mainHandler.post {
+                    updateRealUpdateBadges()
+                    renderContent(animate = false)
+                    handleDeepLink(intent, retried = true)
+                }
+            }
+        } else {
+            intent.data = null
+            Toast.makeText(this, "That app isn't on Xcluice Play yet", Toast.LENGTH_SHORT).show()
+        }
     }
 
     override fun onResume() {
@@ -2673,58 +2720,25 @@ class MainActivity : Activity() {
         val installed = all.filter { ApkInstaller.resolveInstalledPackage(this, it) != null }
         val wishListApps = all.filter { wishlist.contains(it.id) }
 
-        val banner = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            background = roundedBg(cSurface(), 16, cBorder())
-            setPadding(dp(14), dp(14), dp(14), dp(14))
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                bottomMargin = dp(16)
-            }
-        }
-        val shieldCircle = FrameLayout(this).apply {
-            background = roundedBg(cPlayTonal(), 20)
-            layoutParams = LinearLayout.LayoutParams(dp(40), dp(40)).apply { marginEnd = dp(12) }
-            addView(ImageView(this@MainActivity).apply {
-                setImageResource(R.drawable.ic_shield_check)
-                setColorFilter(cPlayGreen())
-                layoutParams = FrameLayout.LayoutParams(dp(22), dp(22), Gravity.CENTER)
-            })
-        }
-        banner.addView(shieldCircle)
-
-        val bannerText = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-        }
-        bannerText.addView(TextView(this).apply {
-            text = "Xcluice Play Protect"
-            setTextColor(cText())
-            textSize = 14.5f
-            typeface = Typeface.DEFAULT_BOLD
-        })
-        bannerText.addView(TextView(this).apply {
-            text = "${installed.size} installed · Auto-cleans APKs after install"
-            setTextColor(cSubText())
-            textSize = 12f
-        })
-        banner.addView(bannerText)
-
         if (subTab == "Updates" && updates.isNotEmpty()) {
             val updateAllBtn = TextView(this).apply {
-                text = "Update all"
+                text = "Update all (${updates.size})"
                 setTextColor(Color.WHITE)
-                textSize = 12f
+                textSize = 13f
                 typeface = Typeface.DEFAULT_BOLD
-                background = rippleRounded(cPlayGreen(), 18)
-                setPadding(dp(14), dp(8), dp(14), dp(8))
+                gravity = Gravity.CENTER
+                background = rippleRounded(cPlayGreen(), 20)
+                setPadding(dp(16), dp(10), dp(16), dp(10))
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = dp(14)
+                    gravity = Gravity.END
+                }
                 setOnClickListener { updates.forEach { triggerDownloadAndInstall(it) } }
             }
             attachPressSpring(updateAllBtn, 0.93f)
-            banner.addView(updateAllBtn)
+            if (animate) animateCardEnter(updateAllBtn, 0)
+            contentContainer.addView(updateAllBtn)
         }
-        if (animate) animateCardEnter(banner, 0)
-        contentContainer.addView(banner)
 
         when (subTab) {
             "Updates" -> {
