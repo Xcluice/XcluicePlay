@@ -16,7 +16,9 @@ object ApkInstaller {
 
     private const val PREF_PKG_MAP = "xcluice_pkg_map"
     private const val PREF_INSTALLED_TAGS = "xcluice_installed_tags"
-    private val STRICT_SEMVER = Regex("^[vV]?\\d+\\.\\d+(?:\\.\\d+){0,2}$")
+    private val STRICT_SEMVER = Regex("^[vV]?\\d+\\.\\d+(?:\\.\\d+){0,2}(?:[-+].*)?$")
+    private val LEADING_SEMVER = Regex("^[vV]?(\\d+(?:\\.\\d+){1,3})")
+    private val BUILD_TAG = Regex("^(?:build|b|r|rev)[-_]?(\\d+)$", RegexOption.IGNORE_CASE)
 
     fun canInstallPackages(context: Context): Boolean {
         return context.packageManager.canRequestPackageInstalls()
@@ -91,7 +93,14 @@ object ApkInstaller {
             return false
         }
         val tag = latestTag.trim()
-        if (tag.equals("Offline", true) || tag.equals("Unavailable", true) || tag.equals("Pending", true)) {
+        if (tag.equals("Offline", true) || tag.equals("Unavailable", true) || tag.equals("Pending", true) || tag.equals("Release", true)) {
+            return false
+        }
+
+        val inst = installedVersion.trim()
+        val normInst = inst.removePrefix("v").removePrefix("V")
+        val normTag = tag.removePrefix("v").removePrefix("V")
+        if (normInst.equals(normTag, ignoreCase = true)) {
             return false
         }
 
@@ -100,26 +109,36 @@ object ApkInstaller {
             return !recordedTag.equals(tag, ignoreCase = true)
         }
 
-        val inst = installedVersion.trim()
-        if (!STRICT_SEMVER.matches(inst) || !STRICT_SEMVER.matches(tag)) {
-            return false
+        if (STRICT_SEMVER.matches(inst) && STRICT_SEMVER.matches(tag)) {
+            val a = parseSemverTuple(inst)
+            val b = parseSemverTuple(tag)
+            if (a.isNotEmpty() && b.isNotEmpty()) {
+                val maxLen = maxOf(a.size, b.size)
+                for (i in 0 until maxLen) {
+                    val av = a.getOrElse(i) { 0 }
+                    val bv = b.getOrElse(i) { 0 }
+                    if (bv > av) return true
+                    if (bv < av) return false
+                }
+                return false
+            }
         }
 
-        val a = parseStrictSemver(inst)
-        val b = parseStrictSemver(tag)
-        if (a.isEmpty() || b.isEmpty()) return false
-        val maxLen = maxOf(a.size, b.size)
-        for (i in 0 until maxLen) {
-            val av = a.getOrElse(i) { 0 }
-            val bv = b.getOrElse(i) { 0 }
-            if (bv > av) return true
-            if (bv < av) return false
+        val tagBuild = BUILD_TAG.matchEntire(tag)?.groupValues?.getOrNull(1)?.toLongOrNull()
+        val instBuild = BUILD_TAG.matchEntire(inst)?.groupValues?.getOrNull(1)?.toLongOrNull()
+        if (tagBuild != null && instBuild != null) {
+            return tagBuild > instBuild
         }
+        if (tagBuild != null) {
+            return true
+        }
+
         return false
     }
 
-    private fun parseStrictSemver(raw: String): List<Int> {
-        return raw.removePrefix("v").removePrefix("V")
+    private fun parseSemverTuple(raw: String): List<Int> {
+        val m = LEADING_SEMVER.find(raw.trim()) ?: return emptyList()
+        return m.groupValues[1]
             .split(".")
             .mapNotNull { it.toIntOrNull() }
     }

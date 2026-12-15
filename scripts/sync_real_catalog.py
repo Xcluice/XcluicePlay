@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
 Fetches the latest GitHub Releases metadata for all Xcluice Android apps (public + verified private releases)
-and bundles app/src/main/assets/catalog_releases.json so Xcluice Play opens instantly
-with real versions, sizes, What's New notes, screenshots, and APK URLs — zero token in the app.
+plus auto-discovers any newly released public Xcluice/* APK repos into `_discovered`,
+and bundles app/src/main/assets/catalog_releases.json so Xcluice Play opens instantly — zero token in the app.
 """
 import json
 import os
@@ -48,12 +48,15 @@ PRIVATE_RELEASES = {
     },
 }
 
+IGNORED_DISCOVERY_REPOS = {"xcluiceplay", "xcluicestudiobuilder", "computewars"}
 TOKEN = os.environ.get("GITHUB_TOKEN", "").strip()
+MD_IMG = re.compile(r"!\[[^\]]*\]\((https?://[^\s)]+)\)")
+
 
 def fetch_json(url):
     headers = {
         "Accept": "application/vnd.github+json",
-        "User-Agent": "XcluicePlay-CI/1.7",
+        "User-Agent": "XcluicePlay-CI/1.8",
     }
     if TOKEN:
         headers["Authorization"] = f"Bearer {TOKEN}"
@@ -61,51 +64,137 @@ def fetch_json(url):
     with urllib.request.urlopen(req, timeout=15) as r:
         return json.loads(r.read().decode("utf-8"))
 
+
+def parse_release(data, owner, repo):
+    tag = data.get("tag_name") or "v1.0.0"
+    name = data.get("name") or tag
+    notes = (data.get("body") or "").strip() or "Signed release build published on GitHub Releases."
+    published = (data.get("published_at") or "")[:10]
+    apk_url = ""
+    apk_name = ""
+    apk_size = 0
+    delta_manifest_url = ""
+    release_assets = {}
+    shots = []
+    icon_url = ""
+    for a in data.get("assets") or []:
+        aname = a.get("name") or ""
+        dl = a.get("browser_download_url") or ""
+        if aname and dl:
+            release_assets[aname] = dl
+        low = aname.lower()
+        if low.endswith(".apk") and not apk_url:
+            apk_url = dl
+            apk_name = aname
+            apk_size = int(a.get("size") or 0)
+        elif low == "delta-manifest.json":
+            delta_manifest_url = dl
+        elif low.endswith((".png", ".jpg", ".jpeg", ".webp")):
+            if "icon" in low and not icon_url:
+                icon_url = dl
+            else:
+                shots.append(dl)
+    for m in MD_IMG.findall(notes):
+        if m not in shots:
+            shots.append(m)
+    rel = {
+        "versionTag": tag,
+        "releaseName": name,
+        "whatsNew": notes,
+        "apkDownloadUrl": apk_url,
+        "apkFileName": apk_name,
+        "apkSizeBytes": apk_size,
+        "publishedAt": published,
+        "screenshotUrls": shots[:6],
+        "releasePageUrl": data.get("html_url") or f"https://github.com/{owner}/{repo}/releases/latest",
+        "deltaManifestUrl": delta_manifest_url,
+        "releaseAssets": release_assets,
+    }
+    return rel, icon_url
+
+
+def classify_repo(repo_name, description, topics):
+    blob = f"{repo_name} {description} {' '.join(topics)}".lower()
+    game_words = (
+        "game", "fps", "shooter", "horror", "survival", "arcade", "escape",
+        "clash", "3d", "opengl", "strategy", "puzzle", "runner", "racing", "rpg", "ward",
+    )
+    is_game = any(w in blob for w in game_words)
+    tab = "games" if is_game else "apps"
+    if is_game:
+        category = "Strategy" if any(w in blob for w in ("strategy", "puzzle", "chess")) else "Action"
+    elif any(w in blob for w in ("chat", "dialer", "call", "msg")):
+        category = "Communication"
+    elif any(w in blob for w in ("launcher", "widget", "icon", "theme")):
+        category = "Personalization"
+    elif any(w in blob for w in ("note", "study", "ai", "pdf", "focus")):
+        category = "Productivity"
+    else:
+        category = "Tools"
+    return tab, category, is_game
+
+
 def main():
     out = dict(PRIVATE_RELEASES)
-    md_img = re.compile(r"!\[[^\]]*\]\((https?://[^\s)]+)\)")
+    known_repos = {repo.lower() for _, _, repo in PUBLIC_APPS} | IGNORED_DISCOVERY_REPOS
+
     for app_id, owner, repo in PUBLIC_APPS:
         try:
             data = fetch_json(f"https://api.github.com/repos/{owner}/{repo}/releases/latest")
-            tag = data.get("tag_name") or "v1.0.0"
-            name = data.get("name") or tag
-            notes = (data.get("body") or "").strip() or "Signed release build published on GitHub Releases."
-            published = (data.get("published_at") or "")[:10]
-            apk_url = ""
-            apk_name = ""
-            apk_size = 0
-            shots = []
-            for a in data.get("assets") or []:
-                aname = a.get("name") or ""
-                dl = a.get("browser_download_url") or ""
-                if aname.lower().endswith(".apk") and not apk_url:
-                    apk_url = dl
-                    apk_name = aname
-                    apk_size = int(a.get("size") or 0)
-                elif aname.lower().endswith((".png", ".jpg", ".jpeg", ".webp")):
-                    shots.append(dl)
-            for m in md_img.findall(notes):
-                if m not in shots:
-                    shots.append(m)
-            out[app_id] = {
-                "versionTag": tag,
-                "releaseName": name,
-                "whatsNew": notes,
-                "apkDownloadUrl": apk_url,
-                "apkFileName": apk_name,
-                "apkSizeBytes": apk_size,
-                "publishedAt": published,
-                "screenshotUrls": shots[:6],
-                "releasePageUrl": data.get("html_url") or f"https://github.com/{owner}/{repo}/releases/latest",
-            }
-            print(f"[OK] {app_id}: {tag} ({round(apk_size/1024/1024, 2)} MB)")
+            rel, _ = parse_release(data, owner, repo)
+            out[app_id] = rel
+            print(f"[OK] {app_id}: {rel['versionTag']} ({round(rel['apkSizeBytes']/1024/1024, 2)} MB)")
         except Exception as e:
             print(f"[WARN] {app_id}: {e}")
 
+    discovered = []
+    try:
+        repos = fetch_json("https://api.github.com/users/Xcluice/repos?sort=pushed&direction=desc&per_page=100")
+        for r in repos:
+            if r.get("private") or r.get("archived") or r.get("fork"):
+                continue
+            repo_name = (r.get("name") or "").strip()
+            if not repo_name or repo_name.lower() in known_repos:
+                continue
+            try:
+                data = fetch_json(f"https://api.github.com/repos/Xcluice/{repo_name}/releases/latest")
+                rel, icon_url = parse_release(data, "Xcluice", repo_name)
+                if not rel["apkDownloadUrl"]:
+                    continue
+                desc = (r.get("description") or "").strip()
+                topics = r.get("topics") or []
+                tab, category, is_game = classify_repo(repo_name, desc, topics)
+                slug = re.sub(r"[^a-z0-9]", "", repo_name.lower())
+                app_id = "gh_" + re.sub(r"[^a-z0-9]+", "_", repo_name.lower()).strip("_")
+                display = " ".join(w[:1].upper() + w[1:] for w in re.split(r"[-_ ]+", repo_name) if w) or repo_name
+                tags = [t[:1].upper() + t[1:] for t in topics[:3]] or [category, "GitHub Release"]
+                discovered.append({
+                    "id": app_id,
+                    "name": display,
+                    "developer": "Xcluice Games" if is_game else "Xcluice",
+                    "repoOwner": "Xcluice",
+                    "repoName": repo_name,
+                    "candidatePackages": [f"com.xcluice.{slug}"],
+                    "tab": tab,
+                    "category": category,
+                    "summary": desc or "Signed Android release published by Xcluice on GitHub Releases.",
+                    "tags": tags,
+                    "defaultScreenshots": rel["screenshotUrls"],
+                    "remoteIconUrl": icon_url,
+                    "release": rel,
+                })
+                print(f"[DISCOVERED] {repo_name}: {rel['versionTag']} ({tab}/{category})")
+            except Exception:
+                continue
+    except Exception as e:
+        print(f"[WARN] Auto-discovery skipped: {e}")
+
+    out["_discovered"] = discovered
     assets_dir = Path("app/src/main/assets")
     assets_dir.mkdir(parents=True, exist_ok=True)
     (assets_dir / "catalog_releases.json").write_text(json.dumps(out, indent=2), encoding="utf-8")
-    print(f"Wrote catalog_releases.json with {len(out)} releases (including private repo releases).")
+    print(f"Wrote catalog_releases.json with {len(out) - 1} built-in + {len(discovered)} auto-discovered releases.")
+
 
 if __name__ == "__main__":
     main()

@@ -341,6 +341,14 @@ object DeveloperServerClient {
     }
 
     fun fetchCommunityCatalog(onDone: (Boolean) -> Unit) {
+        // Automatically discover any new public Xcluice/* repos with APK releases + refresh installed apps
+        StoreCatalog.discoverNewXcluiceAppsAsync(forceRefresh = false) {
+            mainHandler.post { onDone(true) }
+        }
+        StoreCatalog.refreshInstalledAppsAsync {
+            mainHandler.post { onDone(true) }
+        }
+
         executor.execute {
             try {
                 // Fast path: direct single-hop read to Supabase Mumbai (skips US Vercel detour!)
