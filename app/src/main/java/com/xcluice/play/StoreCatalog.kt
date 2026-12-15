@@ -377,7 +377,16 @@ object StoreCatalog {
                     val mergedShots = if (release.screenshotUrls.isNotEmpty()) release.screenshotUrls else existing.screenshotUrls
                     cache[app.id] = existing.copy(screenshotUrls = mergedShots)
                 } else {
-                    cache[app.id] = release
+                    // Keep the full release we already fetched (delta manifest, assets) when the server entry is the same version.
+                    val saved = if (hasGitHubRepo) loadPersisted(app.id) else null
+                    if (saved != null && saved.versionTag == release.versionTag) {
+                        cache[app.id] = saved.copy(
+                            screenshotUrls = release.screenshotUrls.ifEmpty { saved.screenshotUrls }
+                        )
+                    } else {
+                        cache[app.id] = release
+                        if (hasGitHubRepo) forgetChecked(app.id)
+                    }
                 }
             }
         }
@@ -386,9 +395,84 @@ object StoreCatalog {
     private val executor = Executors.newFixedThreadPool(4)
     private val cache = HashMap<String, LiveReleaseInfo>()
 
+    // ---- On-disk release cache: info + ETag + time of last successful check, per app ----
+    private const val REL_PREFS = "xcluice_release_cache_v1"
+    private const val RELEASE_TTL_MS = 30 * 60 * 1000L
+    private var appCtx: Context? = null
+
+    private fun relPrefs() = appCtx?.getSharedPreferences(REL_PREFS, Context.MODE_PRIVATE)
+
+    private fun isFresh(appId: String): Boolean {
+        val at = relPrefs()?.getLong("at_$appId", 0L) ?: 0L
+        val age = System.currentTimeMillis() - at
+        return at > 0L && age in 0..RELEASE_TTL_MS
+    }
+
+    private fun markChecked(appId: String) {
+        relPrefs()?.edit()?.putLong("at_$appId", System.currentTimeMillis())?.apply()
+    }
+
+    private fun forgetChecked(appId: String) {
+        relPrefs()?.edit()?.remove("at_$appId")?.apply()
+    }
+
+    private fun infoToJson(i: LiveReleaseInfo): JSONObject = JSONObject().apply {
+        put("versionTag", i.versionTag)
+        put("releaseName", i.releaseName)
+        put("whatsNew", i.whatsNew)
+        put("apkDownloadUrl", i.apkDownloadUrl ?: "")
+        put("apkFileName", i.apkFileName ?: "")
+        put("apkSizeBytes", i.apkSizeBytes)
+        put("publishedAt", i.publishedAt)
+        put("screenshotUrls", JSONArray(i.screenshotUrls))
+        put("releasePageUrl", i.releasePageUrl)
+        put("deltaManifestUrl", i.deltaManifestUrl ?: "")
+        put("releaseAssets", JSONObject(i.releaseAssets as Map<*, *>))
+    }
+
+    private fun jsonToInfo(o: JSONObject): LiveReleaseInfo {
+        val shots = ArrayList<String>()
+        o.optJSONArray("screenshotUrls")?.let { for (k in 0 until it.length()) shots.add(it.optString(k)) }
+        val assets = HashMap<String, String>()
+        o.optJSONObject("releaseAssets")?.let { a -> a.keys().forEach { k -> assets[k] = a.optString(k) } }
+        return LiveReleaseInfo(
+            versionTag = o.optString("versionTag"),
+            releaseName = o.optString("releaseName"),
+            whatsNew = o.optString("whatsNew"),
+            apkDownloadUrl = o.optString("apkDownloadUrl").ifBlank { null },
+            apkFileName = o.optString("apkFileName").ifBlank { null },
+            apkSizeBytes = o.optLong("apkSizeBytes"),
+            publishedAt = o.optString("publishedAt"),
+            screenshotUrls = shots,
+            releasePageUrl = o.optString("releasePageUrl"),
+            deltaManifestUrl = o.optString("deltaManifestUrl").ifBlank { null },
+            releaseAssets = assets
+        )
+    }
+
+    private fun loadPersisted(appId: String): LiveReleaseInfo? = try {
+        relPrefs()?.getString("info_$appId", null)?.let { jsonToInfo(JSONObject(it)) }
+    } catch (_: Exception) {
+        null
+    }
+
+    private fun savePersisted(appId: String, info: LiveReleaseInfo, etag: String?) {
+        relPrefs()?.edit()
+            ?.putString("info_$appId", infoToJson(info).toString())
+            ?.putString("etag_$appId", etag ?: "")
+            ?.putLong("at_$appId", System.currentTimeMillis())
+            ?.apply()
+    }
+
     fun getCached(appId: String): LiveReleaseInfo? = synchronized(cache) { cache[appId] }
 
     fun preloadBundledSnapshot(context: Context) {
+        appCtx = context.applicationContext
+        synchronized(cache) {
+            for (app in APPS) {
+                loadPersisted(app.id)?.let { cache[app.id] = it }
+            }
+        }
         DeveloperServerClient.preloadCachedCatalog(context)
         try {
             val raw = context.assets.open("catalog_releases.json").bufferedReader().use { it.readText() }
@@ -426,6 +510,7 @@ object StoreCatalog {
     fun fetchReleaseAsync(
         app: StoreApp,
         forceRefresh: Boolean = false,
+        userInitiated: Boolean = false,
         onResult: (LiveReleaseInfo) -> Unit
     ) {
         if (app.isCommunityApp) {
@@ -466,6 +551,13 @@ object StoreCatalog {
             getCached(app.id)?.let { onResult(it) }
             return
         }
+        // Automatic refreshes skip the network for 30 minutes; only pull-to-refresh bypasses this.
+        if (!userInitiated && isFresh(app.id)) {
+            getCached(app.id)?.let {
+                onResult(it)
+                return
+            }
+        }
         executor.execute {
             val info = fetchReleaseBlocking(app)
             if (info != null) {
@@ -477,12 +569,24 @@ object StoreCatalog {
         }
     }
 
-    private fun fetchReleaseBlocking(app: StoreApp): LiveReleaseInfo? {
+    private fun fetchReleaseBlocking(app: StoreApp, allowEtag: Boolean = true): LiveReleaseInfo? {
         val releasePage = "https://github.com/${app.repoOwner}/${app.repoName}/releases/latest"
         try {
             val apiUrl = "https://api.github.com/repos/${app.repoOwner}/${app.repoName}/releases/latest"
-            val conn = openGitHubConnection(apiUrl)
+            val savedInfo = if (allowEtag) loadPersisted(app.id) else null
+            val etag = if (savedInfo != null) relPrefs()?.getString("etag_${app.id}", null)?.ifBlank { null } else null
+            val conn = openGitHubConnection(apiUrl, etag)
             val code = conn.responseCode
+            if (code == HttpURLConnection.HTTP_NOT_MODIFIED && savedInfo != null) {
+                // Nothing changed: GitHub sent no body, so this costs a few hundred bytes.
+                conn.disconnect()
+                markChecked(app.id)
+                return savedInfo
+            }
+            if (code == HttpURLConnection.HTTP_NOT_MODIFIED) {
+                conn.disconnect()
+                return fetchReleaseBlocking(app, allowEtag = false)
+            }
             if (code !in 200..299) {
                 return getCached(app.id) ?: LiveReleaseInfo(
                     versionTag = "Unavailable",
@@ -552,7 +656,7 @@ object StoreCatalog {
             val resolvedApkUrl = apkUrl ?: fallbackCached?.apkDownloadUrl
             val resolvedApkSize = if (apkSize > 0L) apkSize else (fallbackCached?.apkSizeBytes ?: 0L)
 
-            return LiveReleaseInfo(
+            val result = LiveReleaseInfo(
                 versionTag = tag,
                 releaseName = name,
                 whatsNew = notes,
@@ -565,13 +669,16 @@ object StoreCatalog {
                 deltaManifestUrl = deltaManifestUrl ?: fallbackCached?.deltaManifestUrl,
                 releaseAssets = if (releaseAssets.isNotEmpty()) releaseAssets else (fallbackCached?.releaseAssets ?: emptyMap())
             )
+            savePersisted(app.id, result, conn.getHeaderField("ETag"))
+            return result
         } catch (_: Exception) {
             return getCached(app.id)
         }
     }
 
-    fun openGitHubConnection(urlStr: String): HttpURLConnection {
+    fun openGitHubConnection(urlStr: String, etag: String? = null): HttpURLConnection {
         return (URL(urlStr).openConnection() as HttpURLConnection).apply {
+            if (!etag.isNullOrBlank()) setRequestProperty("If-None-Match", etag)
             connectTimeout = 10000
             readTimeout = 12000
             instanceFollowRedirects = true

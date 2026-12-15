@@ -337,7 +337,7 @@ class MainActivity : Activity() {
         mainHandler.postDelayed({ finishOnce() }, 5500L)
 
         publicApps.forEach { app ->
-            StoreCatalog.fetchReleaseAsync(app, forceRefresh = force) {
+            StoreCatalog.fetchReleaseAsync(app, forceRefresh = force, userInitiated = force) {
                 mainHandler.post {
                     updateRealUpdateBadges()
                     renderContent(animate = false)
@@ -959,7 +959,7 @@ class MainActivity : Activity() {
         val dev = DeveloperServerClient.getCurrentDeveloper(this)
         val tabs = when (primaryTab) {
             "games" -> listOf("For you", "Top charts", "Action", "Strategy")
-            "me" -> if (dev != null) listOf("Console", "My Apps", "Studio", "Edit Profile") else listOf("Developer Account", "Studio")
+            "me" -> if (dev != null) listOf("Console", "My Apps", "Edit Profile") else listOf("Developer Account")
             "manage" -> listOf("Updates", "Installed", "Wishlist")
             else -> listOf("For you", "Top charts", "Productivity", "Tools", "Communication", "Personalization")
         }
@@ -1162,24 +1162,6 @@ class MainActivity : Activity() {
     // ==================== ME TAB (DEVELOPER ACCOUNT & APP PUBLISHER) ====================
 
     private fun renderMeView(animate: Boolean) {
-        if (subTab == "Studio") {
-            StudioTabController.render(
-                activity = this,
-                container = contentContainer,
-                isDark = isDark,
-                onRefreshUi = { renderContent(animate = false) },
-                onPublished = {
-                    DeveloperServerClient.fetchCommunityCatalog {
-                        updateRealUpdateBadges()
-                        subTab = "My Apps"
-                        renderSubTabs()
-                        renderContent(animate = true)
-                    }
-                }
-            )
-            return
-        }
-
         val dev = DeveloperServerClient.getCurrentDeveloper(this)
         if (dev == null) {
             renderDeveloperAuthView(animate)
