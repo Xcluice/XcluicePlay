@@ -1,0 +1,46 @@
+name: Publish release catalog
+
+# Builds one small catalog.json with every Xcluice release and new app, so phones
+# make a single "only if changed" request instead of one request per app.
+on:
+  schedule:
+    - cron: '*/15 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: catalog
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build catalog
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 scripts/sync_real_catalog.py "$RUNNER_TEMP/catalog.json"
+
+      - name: Publish if changed
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          NEW="$RUNNER_TEMP/catalog.json"
+          python3 -c "import json,sys; d=json.load(open(sys.argv[1])); assert len(d) > 5" "$NEW"
+          rm -rf pub && mkdir pub && cd pub
+          git init -q -b catalog-data
+          git remote add origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          if git fetch -q --depth 1 origin catalog-data 2>/dev/null; then
+            git show FETCH_HEAD:catalog.json > "$RUNNER_TEMP/old.json" 2>/dev/null || true
+            if cmp -s "$RUNNER_TEMP/old.json" "$NEW"; then echo "Catalog unchanged"; exit 0; fi
+          fi
+          cp "$NEW" catalog.json
+          git add catalog.json
+          git -c user.name=Xcluice -c user.email=xcluice@gmail.com commit -q -m "Update catalog"
+          git push -q --force origin catalog-data
+          echo "Catalog published"

@@ -7,6 +7,7 @@ and bundles app/src/main/assets/catalog_releases.json so Xcluice Play opens inst
 import json
 import os
 import re
+import sys
 import urllib.request
 from pathlib import Path
 
@@ -148,6 +149,7 @@ def main():
             print(f"[WARN] {app_id}: {e}")
 
     discovered = []
+    discovery_ok = False
     try:
         repos = fetch_json("https://api.github.com/users/Xcluice/repos?sort=pushed&direction=desc&per_page=100")
         for r in repos:
@@ -186,14 +188,24 @@ def main():
                 print(f"[DISCOVERED] {repo_name}: {rel['versionTag']} ({tab}/{category})")
             except Exception:
                 continue
+        discovery_ok = True
     except Exception as e:
         print(f"[WARN] Auto-discovery skipped: {e}")
 
-    out["_discovered"] = discovered
-    assets_dir = Path("app/src/main/assets")
-    assets_dir.mkdir(parents=True, exist_ok=True)
-    (assets_dir / "catalog_releases.json").write_text(json.dumps(out, indent=2), encoding="utf-8")
-    print(f"Wrote catalog_releases.json with {len(out) - 1} built-in + {len(discovered)} auto-discovered releases.")
+    # Stable order, so the file only changes when a release really changes.
+    discovered.sort(key=lambda d: d["repoName"].lower())
+    # If the repo listing failed, leave the key out so phones keep the apps they already know.
+    if discovery_ok:
+        out["_discovered"] = discovered
+    if len(sys.argv) > 1:
+        target = Path(sys.argv[1])
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(json.dumps(out, separators=(",", ":"), sort_keys=True), encoding="utf-8")
+    else:
+        assets_dir = Path("app/src/main/assets")
+        assets_dir.mkdir(parents=True, exist_ok=True)
+        (assets_dir / "catalog_releases.json").write_text(json.dumps(out, indent=2), encoding="utf-8")
+    print(f"Wrote catalog with {len(out) - 1} built-in + {len(discovered)} auto-discovered releases.")
 
 
 if __name__ == "__main__":

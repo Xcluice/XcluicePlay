@@ -307,6 +307,14 @@ class MainActivity : Activity() {
     }
 
     private fun refreshAllReleases(force: Boolean, onAllFinished: (() -> Unit)? = null) {
+        if (force) {
+            StoreCatalog.syncManifestAsync(userInitiated = true) {
+                mainHandler.post {
+                    updateRealUpdateBadges()
+                    renderContent(animate = false)
+                }
+            }
+        }
         DeveloperServerClient.fetchCommunityCatalog {
             mainHandler.post {
                 updateRealUpdateBadges()

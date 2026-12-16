@@ -341,11 +341,8 @@ object DeveloperServerClient {
     }
 
     fun fetchCommunityCatalog(onDone: (Boolean) -> Unit) {
-        // Automatically discover any new public Xcluice/* repos with APK releases + refresh installed apps
-        StoreCatalog.discoverNewXcluiceAppsAsync(forceRefresh = false) {
-            mainHandler.post { onDone(true) }
-        }
-        StoreCatalog.refreshInstalledAppsAsync {
+        // One small conditional request covers every Xcluice release and any newly published Xcluice app
+        StoreCatalog.syncManifestAsync(userInitiated = false) {
             mainHandler.post { onDone(true) }
         }
 
