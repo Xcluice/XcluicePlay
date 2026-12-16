@@ -52,7 +52,7 @@ jobs:
           APK=$(ls app/build/outputs/apk/release/*.apk | head -n 1)
           ls -lh "$APK"
           cp "$APK" XcluicePlay-release.apk
-          NEW_TAG="${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.8.5' }}"
+          NEW_TAG="${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.8.6' }}"
 
           PREV_TAG=$(curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" \
             "https://api.github.com/repos/${{ github.repository }}/releases/latest" \
@@ -76,12 +76,13 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.8.5' }}
-          name: Xcluice Play ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.8.5' }}
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.8.6' }}
+          name: Xcluice Play ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.8.6' }}
           fail_on_unmatched_files: false
           body: |
-            - Much less data: new releases and brand-new Xcluice apps are found with one tiny "only if changed" request to a catalog the server rebuilds every 15 minutes, instead of one request per app plus a scan of every repo
-            - Pull to refresh still checks GitHub directly
+            - Fixed release fetch rate-limit errors: pull-to-refresh now uses the single conditional catalog.json request (zero GitHub API quota) instead of firing 21 simultaneous api.github.com calls, and preserves saved per-app ETags
+            - Fixed missing app updates for prefixed build tags (android-build-61), build-NNN apps compared against installed Android versionCode, and single-number tags (v2)
+            - Shortened manifest check cooldown to 2 minutes (304 Not Modified costs ~300 bytes) and prevented apps missing an APK URL from being cached as fresh
           files: |
             XcluicePlay-release.apk
             XcluicePlay-delta.xpatch

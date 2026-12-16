@@ -379,7 +379,6 @@ object StoreCatalog {
                     val mergedShots = if (release.screenshotUrls.isNotEmpty()) release.screenshotUrls else existing.screenshotUrls
                     cache[app.id] = existing.copy(screenshotUrls = mergedShots)
                 } else {
-                    // Keep the full release we already fetched (delta manifest, assets) when the server entry is the same version.
                     val saved = if (hasGitHubRepo) loadPersisted(app.id) else null
                     if (saved != null && saved.versionTag == release.versionTag) {
                         cache[app.id] = saved.copy(
@@ -392,7 +391,6 @@ object StoreCatalog {
                 }
             }
         }
-        // Remove any auto-discovered duplicate if a community entry now explicitly links the same Xcluice repo
         val communityRepos = items.mapNotNull { (app, _) ->
             if (app.repoOwner.equals("Xcluice", ignoreCase = true) && app.repoName.isNotBlank()) {
                 app.repoName.lowercase()
@@ -410,16 +408,20 @@ object StoreCatalog {
     private const val REL_PREFS = "xcluice_release_cache_v1"
     private const val DISCOVERY_PREFS = "xcluice_discovered_apps_v1"
     private const val RELEASE_TTL_MS = 30 * 60 * 1000L
-    private const val MANIFEST_TTL_MS = 10 * 60 * 1000L
+    // raw.githubusercontent.com has no GitHub API rate limit and returns ~300 B on 304 Not Modified
+    private const val MANIFEST_TTL_MS = 2 * 60 * 1000L
     private const val MANIFEST_URL = "https://raw.githubusercontent.com/Xcluice/XcluicePlay/catalog-data/catalog.json"
     private val IGNORED_DISCOVERY_REPOS = setOf("xcluiceplay", "xcluicestudiobuilder")
     private val discoveryInFlight = AtomicBoolean(false)
+    @Volatile private var manifestLastSuccessAt: Long = 0L
     private var appCtx: Context? = null
 
     private fun relPrefs() = appCtx?.getSharedPreferences(REL_PREFS, Context.MODE_PRIVATE)
     private fun discoveryPrefs() = appCtx?.getSharedPreferences(DISCOVERY_PREFS, Context.MODE_PRIVATE)
 
     private fun isFresh(appId: String): Boolean {
+        val cached = getCached(appId)
+        if (cached == null || cached.apkDownloadUrl.isNullOrBlank()) return false
         val at = relPrefs()?.getLong("at_$appId", 0L) ?: 0L
         val age = System.currentTimeMillis() - at
         return at > 0L && age in 0..RELEASE_TTL_MS
@@ -562,12 +564,14 @@ object StoreCatalog {
         null
     }
 
-    private fun savePersisted(appId: String, info: LiveReleaseInfo, etag: String?) {
-        relPrefs()?.edit()
-            ?.putString("info_$appId", infoToJson(info).toString())
-            ?.putString("etag_$appId", etag ?: "")
-            ?.putLong("at_$appId", System.currentTimeMillis())
-            ?.apply()
+    private fun savePersisted(appId: String, info: LiveReleaseInfo, etag: String?, preserveEtag: Boolean = false) {
+        val editor = relPrefs()?.edit() ?: return
+        editor.putString("info_$appId", infoToJson(info).toString())
+        if (!preserveEtag) {
+            editor.putString("etag_$appId", etag ?: "")
+        }
+        editor.putLong("at_$appId", System.currentTimeMillis())
+        editor.apply()
     }
 
     private fun isBundledNewer(bundled: LiveReleaseInfo, persisted: LiveReleaseInfo): Boolean {
@@ -619,14 +623,12 @@ object StoreCatalog {
                     if (existing == null || isBundledNewer(bundled, existing)) {
                         cache[app.id] = bundled
                         if (existing != null) {
-                            // Clear stale ETag so next check pulls fresh deltaManifestUrl/assets
                             relPrefs()?.edit()?.remove("etag_${app.id}")?.remove("at_${app.id}")?.apply()
                         }
                     }
                 }
             }
 
-            // Also load any auto-discovered Xcluice repos bundled by CI
             val discArr = root.optJSONArray("_discovered")
             if (discArr != null && discArr.length() > 0) {
                 val builtInRepos = APPS.map { it.repoName.lowercase() }.toSet()
@@ -656,9 +658,8 @@ object StoreCatalog {
     }
 
     /**
-     * One small file tells us about every release. A scheduled GitHub Action rebuilds it, so the app does one
-     * conditional request (a few hundred bytes when nothing changed) instead of one request per app plus a
-     * 100-repo listing. New Xcluice repos with an APK show up in `_discovered` without any work on the phone.
+     * One small conditional request to raw.githubusercontent.com covers every Xcluice release
+     * and newly published Xcluice app with zero GitHub API rate-limit usage.
      */
     fun syncManifestAsync(userInitiated: Boolean = false, onUpdated: () -> Unit = {}) {
         val prefs = discoveryPrefs() ?: return
@@ -677,17 +678,20 @@ object StoreCatalog {
                 val code = conn.responseCode
                 if (code == HttpURLConnection.HTTP_NOT_MODIFIED) {
                     conn.disconnect()
+                    manifestLastSuccessAt = System.currentTimeMillis()
                     markManifestChecked(prefs)
                     ok = true
+                    if (userInitiated) onUpdated()
                 } else if (code in 200..299) {
                     val body = conn.inputStream.bufferedReader().use { it.readText() }
                     val newEtag = conn.getHeaderField("ETag")
                     conn.disconnect()
                     val changed = applyManifest(JSONObject(body))
                     prefs.edit().putString("manifest_etag", newEtag ?: "").apply()
+                    manifestLastSuccessAt = System.currentTimeMillis()
                     markManifestChecked(prefs)
                     ok = true
-                    if (changed) onUpdated()
+                    if (changed || userInitiated) onUpdated()
                 } else {
                     conn.disconnect()
                 }
@@ -695,26 +699,36 @@ object StoreCatalog {
             } finally {
                 discoveryInFlight.set(false)
             }
-            // Manifest unreachable (offline, or not published yet): fall back to checking installed apps one by one.
             if (!ok) refreshInstalledAppsAsync(onUpdated)
         }
     }
 
-    /** Everything the manifest covered counts as checked, so per-app GitHub requests are skipped for the TTL. */
+    /** Only mark apps that actually have a valid APK download URL so missing entries can still retry. */
     private fun markManifestChecked(prefs: android.content.SharedPreferences) {
         val now = System.currentTimeMillis()
         prefs.edit().putLong("manifest_checked_at", now).apply()
         val rp = relPrefs()?.edit() ?: return
-        APPS.filter { it.isPublicRelease }.forEach { rp.putLong("at_${it.id}", now) }
-        discoveredApps.forEach { rp.putLong("at_${it.id}", now) }
+        APPS.filter { it.isPublicRelease }.forEach { app ->
+            if (!getCached(app.id)?.apkDownloadUrl.isNullOrBlank()) {
+                rp.putLong("at_${app.id}", now)
+            }
+        }
+        discoveredApps.forEach { app ->
+            if (!getCached(app.id)?.apkDownloadUrl.isNullOrBlank()) {
+                rp.putLong("at_${app.id}", now)
+            }
+        }
         rp.apply()
     }
 
-    /** Never replace a newer release we already know about with an older manifest entry. */
     private fun shouldAdopt(existing: LiveReleaseInfo?, incoming: LiveReleaseInfo): Boolean {
         if (incoming.apkDownloadUrl.isNullOrBlank()) return false
         if (existing == null) return true
-        if (existing.versionTag == incoming.versionTag) return existing.apkDownloadUrl.isNullOrBlank()
+        if (existing.versionTag == incoming.versionTag) {
+            return existing.apkDownloadUrl.isNullOrBlank() ||
+                (existing.deltaManifestUrl.isNullOrBlank() && !incoming.deltaManifestUrl.isNullOrBlank()) ||
+                (existing.releaseAssets.isEmpty() && incoming.releaseAssets.isNotEmpty())
+        }
         val inDate = incoming.publishedAt.trim()
         val exDate = existing.publishedAt.trim()
         if (inDate.length >= 10 && exDate.length >= 10 && inDate < exDate) return false
@@ -726,7 +740,8 @@ object StoreCatalog {
         val existing = getCached(app.id)
         if (!shouldAdopt(existing, withShots)) return false
         synchronized(cache) { cache[app.id] = withShots }
-        savePersisted(app.id, withShots, null)
+        // Preserve existing per-app ETag instead of wiping it
+        savePersisted(app.id, withShots, etag = null, preserveEtag = true)
         return true
     }
 
@@ -750,7 +765,6 @@ object StoreCatalog {
             list.add(app)
             item.optJSONObject("release")?.let { if (adoptRelease(app, jsonToInfo(it))) changed = true }
         }
-        // Only ever add or update: a repo missing from one run (API hiccup) must not make an app vanish.
         val known = discoveredApps.map { it.id }.toSet()
         val added = list.filter { it.id !in known }
         if (added.isNotEmpty()) {
@@ -763,7 +777,6 @@ object StoreCatalog {
         return changed
     }
 
-    /** Quietly ETag-checks installed apps so the Updates badge catches new releases on startup. */
     fun refreshInstalledAppsAsync(onUpdated: () -> Unit = {}) {
         val ctx = appCtx ?: return
         val targets = (discoveredApps.toList() + APPS).filter { app ->
@@ -776,71 +789,9 @@ object StoreCatalog {
         }
     }
 
-    private fun buildDiscoveredStoreApp(
-        repoName: String,
-        description: String,
-        topics: List<String>,
-        screenshots: List<String>,
-        remoteIconUrl: String?
-    ): StoreApp {
-        val cleanSlug = repoName.lowercase().replace(Regex("[^a-z0-9]"), "")
-        val id = "gh_" + repoName.lowercase().replace(Regex("[^a-z0-9]+"), "_").trim('_')
-        val displayName = repoName
-            .replace('-', ' ')
-            .replace('_', ' ')
-            .split(' ')
-            .filter { it.isNotBlank() }
-            .joinToString(" ") { w -> w.replaceFirstChar { it.uppercaseChar() } }
-            .ifBlank { repoName }
-
-        val blob = (repoName + " " + description + " " + topics.joinToString(" ")).lowercase()
-        val isGame = listOf(
-            "game", "fps", "shooter", "horror", "survival", "arcade", "escape",
-            "clash", "3d", "opengl", "strategy", "puzzle", "runner", "racing", "rpg", "ward"
-        ).any { blob.contains(it) }
-
-        val tab = if (isGame) "games" else "apps"
-        val category = when {
-            isGame && (blob.contains("strategy") || blob.contains("puzzle") || blob.contains("chess")) -> "Strategy"
-            isGame -> "Action"
-            blob.contains("chat") || blob.contains("dialer") || blob.contains("call") || blob.contains("msg") -> "Communication"
-            blob.contains("launcher") || blob.contains("widget") || blob.contains("icon") || blob.contains("theme") -> "Personalization"
-            blob.contains("note") || blob.contains("study") || blob.contains("ai") || blob.contains("pdf") || blob.contains("focus") -> "Productivity"
-            else -> "Tools"
-        }
-
-        val summary = description.ifBlank { "Signed Android release published by Xcluice on GitHub Releases." }
-        val tagList = buildList {
-            topics.take(3).forEach { add(it.replaceFirstChar { c -> c.uppercaseChar() }) }
-            if (isEmpty()) {
-                add(category)
-                add("GitHub Release")
-            }
-        }
-
-        return StoreApp(
-            id = id,
-            name = displayName,
-            developer = if (isGame) "Xcluice Games" else "Xcluice",
-            repoOwner = "Xcluice",
-            repoName = repoName,
-            candidatePackages = listOf("com.xcluice.$cleanSlug"),
-            tab = tab,
-            category = category,
-            summary = summary,
-            tags = tagList,
-            iconRes = R.drawable.ic_play_monochrome,
-            defaultScreenshots = screenshots,
-            isPublicRelease = true,
-            remoteIconUrl = remoteIconUrl
-        )
-    }
-
-    private fun firstSummaryLine(notes: String): String {
-        val line = notes.lines()
-            .map { it.trim().trimStart('#', '*', '-', ' ') }
-            .firstOrNull { it.length >= 12 && !it.startsWith("![") && !it.startsWith("http") }
-        return line?.take(140) ?: "Signed Android release published by Xcluice on GitHub Releases."
+    private fun isCoveredByManifest(app: StoreApp): Boolean {
+        if (app.id == "xcluice_play_self" || app.isCommunityApp) return false
+        return app.repoOwner.equals("Xcluice", ignoreCase = true) && app.isPublicRelease
     }
 
     fun fetchReleaseAsync(
@@ -887,9 +838,19 @@ object StoreCatalog {
             getCached(app.id)?.let { onResult(it) }
             return
         }
-        // Short cooldown for background checks; pull-to-refresh always bypasses.
+
+        val cachedNow = getCached(app.id)
+        // Avoid firing 21 simultaneous api.github.com requests on pull-to-refresh when catalog.json is already syncing/synced.
+        if (isCoveredByManifest(app) && !cachedNow?.apkDownloadUrl.isNullOrBlank()) {
+            val manifestRecent = manifestLastSuccessAt > 0L && (System.currentTimeMillis() - manifestLastSuccessAt) < MANIFEST_TTL_MS
+            if (discoveryInFlight.get() || manifestRecent) {
+                onResult(cachedNow!!)
+                return
+            }
+        }
+
         if (!userInitiated && isFresh(app.id)) {
-            getCached(app.id)?.let {
+            cachedNow?.let {
                 onResult(it)
                 return
             }
@@ -914,7 +875,6 @@ object StoreCatalog {
             val conn = openGitHubConnection(apiUrl, etag)
             val code = conn.responseCode
             if (code == HttpURLConnection.HTTP_NOT_MODIFIED && savedInfo != null) {
-                // Nothing changed: GitHub sent no body and 304 does not count against rate limit.
                 conn.disconnect()
                 markChecked(app.id)
                 return savedInfo

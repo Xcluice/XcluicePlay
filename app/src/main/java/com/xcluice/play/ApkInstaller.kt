@@ -16,9 +16,9 @@ object ApkInstaller {
 
     private const val PREF_PKG_MAP = "xcluice_pkg_map"
     private const val PREF_INSTALLED_TAGS = "xcluice_installed_tags"
-    private val STRICT_SEMVER = Regex("^[vV]?\\d+\\.\\d+(?:\\.\\d+){0,2}(?:[-+].*)?$")
-    private val LEADING_SEMVER = Regex("^[vV]?(\\d+(?:\\.\\d+){1,3})")
-    private val BUILD_TAG = Regex("^(?:build|b|r|rev)[-_]?(\\d+)$", RegexOption.IGNORE_CASE)
+    private val STRICT_SEMVER = Regex("^[vV]?\\d+(?:\\.\\d+){0,3}(?:[-+].*)?$")
+    private val LEADING_SEMVER = Regex("^[vV]?(\\d+(?:\\.\\d+){0,3})")
+    private val BUILD_TAG = Regex("(?:^|[-_])(?:build|b|r|rev)[-_]?(\\d+)$", RegexOption.IGNORE_CASE)
 
     fun canInstallPackages(context: Context): Boolean {
         return context.packageManager.canRequestPackageInstalls()
@@ -82,6 +82,30 @@ object ApkInstaller {
         }
     }
 
+    fun getInstalledVersionCode(context: Context, packageName: String): Long {
+        return try {
+            val info = context.packageManager.getPackageInfo(packageName, 0)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                info.longVersionCode
+            } else {
+                @Suppress("DEPRECATION")
+                info.versionCode.toLong()
+            }
+        } catch (_: Exception) {
+            -1L
+        }
+    }
+
+    private fun resolveInstalledVersionCodeByAppId(context: Context, appId: String): Long {
+        val pkg = if (appId == "xcluice_play_self") {
+            context.packageName
+        } else {
+            StoreCatalog.allApps().firstOrNull { it.id == appId }
+                ?.let { resolveInstalledPackage(context, it) }
+        } ?: return -1L
+        return getInstalledVersionCode(context, pkg)
+    }
+
     fun isUpdateAvailable(
         context: Context,
         appId: String,
@@ -109,6 +133,20 @@ object ApkInstaller {
             return !recordedTag.equals(tag, ignoreCase = true)
         }
 
+        // Handle build-number tags such as build-220, android-build-61, r12
+        val tagBuild = BUILD_TAG.find(tag)?.groupValues?.getOrNull(1)?.toLongOrNull()
+        val instBuild = BUILD_TAG.find(inst)?.groupValues?.getOrNull(1)?.toLongOrNull()
+        if (tagBuild != null) {
+            if (instBuild != null) return tagBuild > instBuild
+            val installedCode = resolveInstalledVersionCodeByAppId(context, appId)
+            if (installedCode > 0L) {
+                if (installedCode == tagBuild) return false
+                if (tagBuild > installedCode) return true
+            }
+            return true
+        }
+
+        // Handle semver and single-number tags (e.g. v1.8, v1.27.0, v2)
         if (STRICT_SEMVER.matches(inst) && STRICT_SEMVER.matches(tag)) {
             val a = parseSemverTuple(inst)
             val b = parseSemverTuple(tag)
@@ -122,15 +160,6 @@ object ApkInstaller {
                 }
                 return false
             }
-        }
-
-        val tagBuild = BUILD_TAG.matchEntire(tag)?.groupValues?.getOrNull(1)?.toLongOrNull()
-        val instBuild = BUILD_TAG.matchEntire(inst)?.groupValues?.getOrNull(1)?.toLongOrNull()
-        if (tagBuild != null && instBuild != null) {
-            return tagBuild > instBuild
-        }
-        if (tagBuild != null) {
-            return true
         }
 
         return false
