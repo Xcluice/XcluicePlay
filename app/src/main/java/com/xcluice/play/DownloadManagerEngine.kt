@@ -83,7 +83,8 @@ object DownloadManagerEngine {
         pauseFlags[appId] = pauseFlag
         cancelFlags[appId] = cancelFlag
 
-        val dir = File(context.getExternalFilesDir("apks"), "").apply { mkdirs() }
+        val baseDir = context.getExternalFilesDir("apks") ?: File(context.cacheDir, "apks")
+        val dir = baseDir.apply { mkdirs() }
         val partFile = File(dir, "$appId.apk.part")
         val finalFile = File(dir, "$appId.apk")
 
@@ -159,12 +160,16 @@ object DownloadManagerEngine {
                     }
                 }
 
-                val existingBytes = if (partFile.exists()) partFile.length() else 0L
-                val conn = openDownloadConnection(downloadUrl, existingBytes)
-                val code = conn.responseCode
+                var existingBytes = if (partFile.exists()) partFile.length() else 0L
+                var conn = openDownloadConnection(downloadUrl, existingBytes)
+                var code = conn.responseCode
 
                 if (code == 416) {
+                    conn.disconnect()
                     partFile.delete()
+                    existingBytes = 0L
+                    conn = openDownloadConnection(downloadUrl, 0L)
+                    code = conn.responseCode
                 }
 
                 val isResumed = (code == HttpURLConnection.HTTP_PARTIAL && existingBytes > 0L)
@@ -301,7 +306,8 @@ object DownloadManagerEngine {
     fun cancel(context: Context, appId: String) {
         cancelFlags[appId]?.set(true)
         pauseFlags[appId]?.set(false)
-        val partFile = File(context.getExternalFilesDir("apks"), "$appId.apk.part")
+        val baseDir = context.getExternalFilesDir("apks") ?: File(context.cacheDir, "apks")
+        val partFile = File(baseDir, "$appId.apk.part")
         if (partFile.exists()) partFile.delete()
         updateState(DownloadProgressState(appId, DownloadPhase.IDLE))
     }
@@ -309,7 +315,7 @@ object DownloadManagerEngine {
     fun deleteDownloadedApk(context: Context, appId: String) {
         if (appId.isBlank()) return
         try {
-            val dir = context.getExternalFilesDir("apks") ?: return
+            val dir = context.getExternalFilesDir("apks") ?: File(context.cacheDir, "apks")
             val apkFile = File(dir, "$appId.apk")
             val partFile = File(dir, "$appId.apk.part")
             if (apkFile.exists()) apkFile.delete()
@@ -339,7 +345,7 @@ object DownloadManagerEngine {
             if (code in 301..308) {
                 val loc = conn.getHeaderField("Location") ?: return conn
                 conn.disconnect()
-                currentUrl = loc
+                currentUrl = URL(URL(currentUrl), loc).toString()
                 redirects++
             } else {
                 return conn

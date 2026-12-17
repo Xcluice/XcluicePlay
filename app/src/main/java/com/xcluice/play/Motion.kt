@@ -138,6 +138,13 @@ object Motion {
         }
         span.setSpan(hidden, 0, full.length, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
         tv.text = span
+        tv.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+            override fun onViewAttachedToWindow(view: View) {}
+            override fun onViewDetachedFromWindow(view: View) {
+                anim.cancel()
+                view.removeOnAttachStateChangeListener(this)
+            }
+        })
         anim.start()
     }
 
@@ -181,13 +188,17 @@ class ConfettiView(context: Context) : View(context) {
     private var anim: ValueAnimator? = null
 
     fun start(onDone: () -> Unit) {
+        var finished = false
         anim = ValueAnimator.ofFloat(0f, 1f).apply {
             duration = 1700L
             interpolator = LinearInterpolator()
             addUpdateListener {
                 t = it.animatedValue as Float
                 invalidate()
-                if (t >= 1f) post(onDone)
+                if (t >= 1f && !finished) {
+                    finished = true
+                    post(onDone)
+                }
             }
             start()
         }
@@ -234,6 +245,7 @@ class IntroView(context: Context) : View(context) {
     }
 
     fun start(onDone: () -> Unit) {
+        var finished = false
         anim = ValueAnimator.ofFloat(0f, 1f).apply {
             duration = 1900L
             interpolator = LinearInterpolator()
@@ -244,7 +256,10 @@ class IntroView(context: Context) : View(context) {
                 scaleX = 1f + out * 0.18f
                 scaleY = 1f + out * 0.18f
                 invalidate()
-                if (t >= 1f) post(onDone)
+                if (t >= 1f && !finished) {
+                    finished = true
+                    post(onDone)
+                }
             }
             start()
         }
