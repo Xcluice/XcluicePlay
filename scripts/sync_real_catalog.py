@@ -84,10 +84,13 @@ def parse_release(data, owner, repo):
         if aname and dl:
             release_assets[aname] = dl
         low = aname.lower()
-        if low.endswith(".apk") and not apk_url:
-            apk_url = dl
-            apk_name = aname
-            apk_size = int(a.get("size") or 0)
+        if low.endswith(".apk"):
+            is_debug = "debug" in low
+            prev_is_debug = "debug" in apk_name.lower() if apk_name else False
+            if not apk_url or (prev_is_debug and not is_debug):
+                apk_url = dl
+                apk_name = aname
+                apk_size = int(a.get("size") or 0)
         elif low == "delta-manifest.json":
             delta_manifest_url = dl
         elif low.endswith((".png", ".jpg", ".jpeg", ".webp")):

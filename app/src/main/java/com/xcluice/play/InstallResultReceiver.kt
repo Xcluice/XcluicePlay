@@ -30,8 +30,16 @@ class InstallResultReceiver : BroadcastReceiver() {
                     intent.getParcelableExtra(Intent.EXTRA_INTENT)
                 }
                 if (confirmIntent != null) {
-                    confirmIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    context.startActivity(confirmIntent)
+                    try {
+                        confirmIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        context.startActivity(confirmIntent)
+                    } catch (_: Exception) {
+                        DownloadManagerEngine.markInstallFinished(appId)
+                        onInstallEvent?.invoke(appId, false, "Open Xcluice Play to finish installing")
+                    }
+                } else {
+                    DownloadManagerEngine.markInstallFinished(appId)
+                    onInstallEvent?.invoke(appId, false, "Install prompt unavailable")
                 }
             }
             PackageInstaller.STATUS_SUCCESS -> {

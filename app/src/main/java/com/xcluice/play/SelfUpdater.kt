@@ -1,5 +1,6 @@
 package com.xcluice.play
 
+import android.app.Activity
 import android.app.AlertDialog
 import android.content.Context
 import android.os.Handler
@@ -24,13 +25,14 @@ object SelfUpdater {
 
     fun checkForSelfUpdate(context: Context) {
         val currentVersion = ApkInstaller.getInstalledVersionName(context, context.packageName) ?: return
-        StoreCatalog.fetchReleaseAsync(SELF_APP, forceRefresh = true) { info ->
+        StoreCatalog.fetchReleaseAsync(SELF_APP, forceRefresh = true, userInitiated = false) { info ->
             if (info.apkDownloadUrl.isNullOrBlank()) return@fetchReleaseAsync
             if (!ApkInstaller.isUpdateAvailable(context, SELF_APP.id, currentVersion, info.versionTag, info.apkDownloadUrl)) {
                 return@fetchReleaseAsync
             }
 
             Handler(Looper.getMainLooper()).post {
+                if (context is Activity && (context.isFinishing || context.isDestroyed)) return@post
                 val msg = if (!info.deltaManifestUrl.isNullOrBlank()) {
                     "Smart Update ready (downloads only changed bytes)\n\nWhat's new:\n\n${info.whatsNew}"
                 } else {

@@ -128,11 +128,6 @@ object ApkInstaller {
             return false
         }
 
-        val recordedTag = getRecordedReleaseTag(context, appId)
-        if (!recordedTag.isNullOrBlank()) {
-            return !recordedTag.equals(tag, ignoreCase = true)
-        }
-
         // Handle build-number tags such as build-220, android-build-61, r12
         val tagBuild = BUILD_TAG.find(tag)?.groupValues?.getOrNull(1)?.toLongOrNull()
         val instBuild = BUILD_TAG.find(inst)?.groupValues?.getOrNull(1)?.toLongOrNull()
@@ -140,8 +135,11 @@ object ApkInstaller {
             if (instBuild != null) return tagBuild > instBuild
             val installedCode = resolveInstalledVersionCodeByAppId(context, appId)
             if (installedCode > 0L) {
-                if (installedCode == tagBuild) return false
-                if (tagBuild > installedCode) return true
+                return tagBuild > installedCode
+            }
+            val recordedTag = getRecordedReleaseTag(context, appId)
+            if (!recordedTag.isNullOrBlank()) {
+                return !recordedTag.equals(tag, ignoreCase = true)
             }
             return true
         }
@@ -160,6 +158,11 @@ object ApkInstaller {
                 }
                 return false
             }
+        }
+
+        val recordedTag = getRecordedReleaseTag(context, appId)
+        if (!recordedTag.isNullOrBlank()) {
+            return !recordedTag.equals(tag, ignoreCase = true)
         }
 
         return false
@@ -255,33 +258,38 @@ object ApkInstaller {
             }
             val sessionId = installer.createSession(params)
             val session = installer.openSession(sessionId)
-
-            FileInputStream(apkFile).use { input ->
-                session.openWrite("base.apk", 0, apkFile.length()).use { output ->
-                    val buf = ByteArray(32 * 1024)
-                    while (true) {
-                        val n = input.read(buf)
-                        if (n <= 0) break
-                        output.write(buf, 0, n)
+            try {
+                FileInputStream(apkFile).use { input ->
+                    session.openWrite("base.apk", 0, apkFile.length()).use { output ->
+                        val buf = ByteArray(32 * 1024)
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n <= 0) break
+                            output.write(buf, 0, n)
+                        }
+                        session.fsync(output)
                     }
-                    session.fsync(output)
                 }
-            }
 
-            val callbackIntent = Intent(context, InstallResultReceiver::class.java).apply {
-                putExtra(InstallResultReceiver.EXTRA_APP_ID, appId)
-                if (!versionTag.isNullOrBlank()) {
-                    putExtra(InstallResultReceiver.EXTRA_VERSION_TAG, versionTag)
+                val callbackIntent = Intent(context, InstallResultReceiver::class.java).apply {
+                    putExtra(InstallResultReceiver.EXTRA_APP_ID, appId)
+                    if (!versionTag.isNullOrBlank()) {
+                        putExtra(InstallResultReceiver.EXTRA_VERSION_TAG, versionTag)
+                    }
                 }
+                val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
+                } else {
+                    PendingIntent.FLAG_UPDATE_CURRENT
+                }
+                val pendingIntent = PendingIntent.getBroadcast(context, sessionId, callbackIntent, flags)
+                session.commit(pendingIntent.intentSender)
+            } catch (t: Exception) {
+                try { session.abandon() } catch (_: Exception) {}
+                throw t
+            } finally {
+                try { session.close() } catch (_: Exception) {}
             }
-            val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
-            } else {
-                PendingIntent.FLAG_UPDATE_CURRENT
-            }
-            val pendingIntent = PendingIntent.getBroadcast(context, sessionId, callbackIntent, flags)
-            session.commit(pendingIntent.intentSender)
-            session.close()
             Result.success(Unit)
         } catch (e: Exception) {
             DownloadManagerEngine.markInstallFinished(appId)

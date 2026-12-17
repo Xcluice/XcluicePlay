@@ -109,13 +109,19 @@ class PullToRefreshLayout(
                 refreshIcon.rotation = currentPull * 2.6f
                 return true
             }
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+            MotionEvent.ACTION_UP -> {
                 isDragging = false
                 if (currentPull >= triggerDistance) {
                     startRefreshing()
                 } else {
                     hideIndicator()
                 }
+                currentPull = 0f
+                return true
+            }
+            MotionEvent.ACTION_CANCEL -> {
+                isDragging = false
+                hideIndicator()
                 currentPull = 0f
                 return true
             }

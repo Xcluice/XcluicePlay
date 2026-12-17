@@ -16,6 +16,7 @@
         <package android:name="com.xcluice.app" />
         <package android:name="com.xcluice.custosis" />
         <package android:name="com.xcluice.sniptext" />
+        <package android:name="com.xcluice.phone" />
         <package android:name="com.xcluice.oppocaller" />
         <package android:name="com.xcluice.digitalwellbeing" />
         <package android:name="com.xcluice.blitz" />
