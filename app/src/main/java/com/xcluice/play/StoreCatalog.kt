@@ -586,6 +586,7 @@ object StoreCatalog {
 
     fun preloadBundledSnapshot(context: Context) {
         appCtx = context.applicationContext
+        manifestLastSuccessAt = discoveryPrefs()?.getLong("manifest_checked_at", 0L) ?: 0L
         synchronized(cache) {
             for (app in APPS) {
                 loadPersisted(app.id)?.let { cache[app.id] = it }
@@ -765,10 +766,28 @@ object StoreCatalog {
             list.add(app)
             item.optJSONObject("release")?.let { if (adoptRelease(app, jsonToInfo(it))) changed = true }
         }
-        val known = discoveredApps.map { it.id }.toSet()
-        val added = list.filter { it.id !in known }
-        if (added.isNotEmpty()) {
-            val merged = discoveredApps.toList() + added
+        val existingById = discoveredApps.associateBy { it.id }
+        val updated = ArrayList<StoreApp>()
+        var metaChanged = false
+        for (app in list) {
+            val prev = existingById[app.id]
+            updated.add(app)
+            if (prev == null ||
+                prev.name != app.name ||
+                prev.summary != app.summary ||
+                prev.remoteIconUrl != app.remoteIconUrl ||
+                prev.candidatePackages != app.candidatePackages ||
+                prev.defaultScreenshots != app.defaultScreenshots ||
+                prev.category != app.category ||
+                prev.tab != app.tab
+            ) {
+                metaChanged = true
+            }
+        }
+        val listIds = list.map { it.id }.toSet()
+        val keptExtras = discoveredApps.filter { it.id !in listIds }
+        val merged = updated + keptExtras
+        if (metaChanged || merged.size != discoveredApps.size) {
             discoveredApps.clear()
             discoveredApps.addAll(merged)
             savePersistedDiscoveredApps(merged)
@@ -858,7 +877,9 @@ object StoreCatalog {
         executor.execute {
             val info = fetchReleaseBlocking(app)
             if (info != null) {
-                synchronized(cache) { cache[app.id] = info }
+                if (info.error == null) {
+                    synchronized(cache) { cache[app.id] = info }
+                }
                 onResult(info)
             } else {
                 getCached(app.id)?.let { onResult(it) }
@@ -925,10 +946,15 @@ object StoreCatalog {
                     if (aName.isNotBlank() && dlUrl.isNotBlank()) {
                         releaseAssets[aName] = dlUrl
                     }
-                    if (aName.endsWith(".apk", ignoreCase = true) && apkUrl == null) {
-                        apkUrl = dlUrl
-                        apkName = aName
-                        apkSize = asset.optLong("size", 0L)
+                    if (aName.endsWith(".apk", ignoreCase = true)) {
+                        val isDebug = aName.contains("debug", ignoreCase = true)
+                        val prevIsDebug = apkName?.contains("debug", ignoreCase = true) == true
+                        val preferNew = apkUrl == null || (prevIsDebug && !isDebug)
+                        if (preferNew) {
+                            apkUrl = dlUrl
+                            apkName = aName
+                            apkSize = asset.optLong("size", 0L)
+                        }
                     } else if (aName.equals("delta-manifest.json", ignoreCase = true)) {
                         deltaManifestUrl = dlUrl
                     } else if (aName.endsWith(".png", true) || aName.endsWith(".jpg", true) || aName.endsWith(".webp", true)) {
