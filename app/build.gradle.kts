@@ -11,8 +11,8 @@ android {
         applicationId = "com.xcluice.play"
         minSdk = 26
         targetSdk = 34
-        versionCode = 33
-        versionName = "1.8.7"
+        versionCode = 34
+        versionName = "1.8.8"
     }
 
     signingConfigs {

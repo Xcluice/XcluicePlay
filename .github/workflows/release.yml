@@ -52,7 +52,7 @@ jobs:
           APK=$(ls app/build/outputs/apk/release/*.apk | head -n 1)
           ls -lh "$APK"
           cp "$APK" XcluicePlay-release.apk
-          NEW_TAG="${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.8.7' }}"
+          NEW_TAG="${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.8.8' }}"
 
           PREV_TAG=$(curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" \
             "https://api.github.com/repos/${{ github.repository }}/releases/latest" \
@@ -76,14 +76,13 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.8.7' }}
-          name: Xcluice Play ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.8.7' }}
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.8.8' }}
+          name: Xcluice Play ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.8.8' }}
           fail_on_unmatched_files: false
           body: |
-            - Fixed new app & update discovery: persisted manifest timestamp across restarts, updated metadata for existing auto-discovered repos, stopped caching transient "Unavailable" errors, and preferred release APKs over debug APKs
-            - Fixed false-positive update loops for newer local builds and stale recorded release tags
-            - Hardened downloads & installs: HTTP 416 retries from byte 0, cacheDir fallback, relative redirect handling, PackageInstaller sessions abandon on failure, and safe confirmIntent launch
-            - Fixed crash, memory, and polish bugs: SelfUpdater activity guard + ETag cache, byte-bounded bitmap LRU cache, PullToRefresh ACTION_CANCEL, Motion animator lifecycle, and OppoCaller package visibility
+            - Restored direct GitHub Releases fetching and automatic Xcluice/* repo discovery (ETag 304 conditional requests with 1-min release / 2-min discovery cooldown) instead of waiting on the delayed catalog.json cron
+            - Installed apps and newly published Xcluice apps now check GitHub Releases directly on startup and pull-to-refresh
+            - Kept all v1.8.7 fixes (release APK preference, no cached "Unavailable" errors, build-tag/versionCode update detection, installer session cleanup, HTTP 416 retry, bounded bitmap cache)
           files: |
             XcluicePlay-release.apk
             XcluicePlay-delta.xpatch
