@@ -4,7 +4,9 @@ Lets an agent publish, update and delete apps on Xcluice Play, signed in as the 
 It does exactly what the Android app's developer screen does: APKs/icons/screenshots go to the Supabase
 `play-assets` bucket and the listing is a row in `play_apps`. No GitHub token involved.
 
-Endpoint: `https://<project>.vercel.app/mcp` (Streamable HTTP, `Authorization: Bearer <MCP_API_KEY>`)
+Endpoint: `https://<project>.vercel.app/mcp` (Streamable HTTP).
+Auth: standard OAuth 2.1 (discovery, dynamic client registration, authorization code + PKCE, refresh tokens), which is what Gemini needs.
+On the consent page enter `MCP_API_KEY` to approve. Clients without OAuth can still send `Authorization: Bearer <MCP_API_KEY>`.
 
 ## Tools
 | Tool | What it does |
@@ -21,10 +23,12 @@ Only apps owned by the developer account can be changed (Supabase row-level secu
 ## Environment variables (Vercel)
 - `MCP_API_KEY` secret for MCP clients. Server refuses everything if unset.
 - `DEV_EMAIL`, `DEV_PASSWORD` login of the developer account (mominx).
+- Optional: `OAUTH_CLIENT_ID` / `OAUTH_CLIENT_SECRET` for connector forms that ask for a fixed client (redirect must be https or localhost).
+- Optional: `PUBLIC_URL` to force the issuer URL.
 - Optional: `SUPABASE_URL`, `SUPABASE_PUBLISHABLE_KEY` (default to the project the app uses).
 
 ## Develop
 `npm install && npm test` runs an end-to-end test against a fake Supabase.
 
 ## Connect
-Add this URL as a custom MCP connector, with header `Authorization: Bearer <MCP_API_KEY>`.
+Give the connector the URL `https://<project>.vercel.app/mcp`. It discovers OAuth by itself; approve once with your key.

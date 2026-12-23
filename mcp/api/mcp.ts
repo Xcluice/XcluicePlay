@@ -1,21 +1,11 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { timingSafeEqual } from "node:crypto";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { buildServer } from "../lib/server.js";
+import { bearerOk, issuer } from "../lib/oauth.js";
 
 function send(res: ServerResponse, status: number, body: unknown, headers: Record<string, string> = {}) {
   res.writeHead(status, { "Content-Type": "application/json", ...headers });
   res.end(JSON.stringify(body));
-}
-
-function authorized(req: IncomingMessage): boolean {
-  const key = process.env.MCP_API_KEY;
-  if (!key) return false; // never run open
-  const m = /^Bearer (.+)$/.exec(req.headers.authorization || "");
-  if (!m) return false;
-  const a = Buffer.from(m[1]);
-  const b = Buffer.from(key);
-  return a.length === b.length && timingSafeEqual(a, b);
 }
 
 async function readBody(req: IncomingMessage): Promise<unknown> {
@@ -32,7 +22,7 @@ async function readBody(req: IncomingMessage): Promise<unknown> {
 
 export default async function handler(req: IncomingMessage, res: ServerResponse) {
   if (!process.env.MCP_API_KEY) return send(res, 503, { error: "Server is not configured (MCP_API_KEY missing)" });
-  if (!authorized(req)) return send(res, 401, { error: "Unauthorized" }, { "WWW-Authenticate": "Bearer" });
+  if (!bearerOk(req)) return send(res, 401, { error: "Unauthorized" }, { "WWW-Authenticate": `Bearer resource_metadata="${issuer(req)}/.well-known/oauth-protected-resource"` });
   if (req.method !== "POST") {
     // Stateless server: no SSE stream or sessions.
     return send(res, 405, { jsonrpc: "2.0", error: { code: -32000, message: "Use POST" }, id: null }, { Allow: "POST" });

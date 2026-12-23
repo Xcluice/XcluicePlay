@@ -40,7 +40,15 @@ await new Promise<void>((r) => fake.listen(0, r));
 const fakeUrl = `http://127.0.0.1:${(fake.address() as any).port}`;
 Object.assign(process.env, { SUPABASE_URL: fakeUrl, DEV_EMAIL: "dev@x.com", DEV_PASSWORD: "pw", MCP_API_KEY: "mcp-secret", ALLOW_INSECURE_ASSET_URL: "1" });
 const { default: handler } = await import("../api/mcp.js");
-const app = http.createServer((q, s) => handler(q, s));
+const { default: oauth } = await import("../api/oauth.js");
+const routes: Record<string, string> = { "/authorize": "authorize", "/token": "token", "/register": "register" };
+const app = http.createServer((q, s) => {
+  const u = new URL(q.url!, "http://x"); let r = routes[u.pathname];
+  if (u.pathname.startsWith("/.well-known/oauth-protected-resource")) r = "protected-resource";
+  if (u.pathname.startsWith("/.well-known/oauth-authorization-server")) r = "metadata";
+  if (!r) return handler(q, s);
+  u.searchParams.set("route", r); q.url = u.pathname + "?" + u.searchParams; return oauth(q, s);
+});
 await new Promise<void>((r) => app.listen(0, r));
 const mcpUrl = new URL(`http://127.0.0.1:${(app.address() as any).port}/mcp`);
 
@@ -97,5 +105,55 @@ r = await call("delete_release", { app_id: id, confirm: "yes" }); assert(r.err &
 r = await call("delete_release", { app_id: id, confirm: id }); assert(!r.err, r.text); assert(!apps.some((a) => a.id === id)); assert.equal(files.size, 0);
 console.log("delete ok:", r.text.replace(/\s+/g, " "));
 assert.equal(logins, 1, "session reused across calls");
+
+
+// ---- OAuth (what Gemini does) ----
+import { createHash, randomBytes } from "node:crypto";
+const origin = mcpUrl.origin;
+const ch = await fetch(mcpUrl, { method: "POST" });
+assert.equal(ch.status, 401);
+assert.match(ch.headers.get("www-authenticate")!, /resource_metadata=".*\/\.well-known\/oauth-protected-resource"/);
+const prm: any = await (await fetch(`${origin}/.well-known/oauth-protected-resource`)).json();
+assert.equal(prm.authorization_servers[0], origin);
+const meta: any = await (await fetch(`${origin}/.well-known/oauth-authorization-server`)).json();
+assert(meta.code_challenge_methods_supported.includes("S256") && meta.registration_endpoint.endsWith("/register"));
+
+const redirect = "https://gemini.example/callback";
+const reg: any = await (await fetch(meta.registration_endpoint, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ redirect_uris: [redirect], client_name: "Gemini" }) })).json();
+assert(reg.client_id);
+const bad = await fetch(meta.registration_endpoint, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ redirect_uris: ["http://evil.com/cb"] }) });
+assert.equal(bad.status, 400, "non-https redirect refused");
+
+const verifier = randomBytes(32).toString("base64url");
+const authQ = new URLSearchParams({ response_type: "code", client_id: reg.client_id, redirect_uri: redirect, state: "xyz", code_challenge: createHash("sha256").update(verifier).digest("base64url"), code_challenge_method: "S256" });
+const page = await fetch(`${meta.authorization_endpoint}?${authQ}`);
+assert.equal(page.status, 200); assert.match(await page.text(), /Allow access/);
+// unregistered redirect is never followed
+const evil = await fetch(`${meta.authorization_endpoint}?${new URLSearchParams({ ...Object.fromEntries(authQ), redirect_uri: "https://evil.example/cb" })}`, { redirect: "manual" });
+assert.equal(evil.status, 400);
+// wrong key
+const form = (key: string) => new URLSearchParams({ ...Object.fromEntries(authQ), key });
+let a = await fetch(meta.authorization_endpoint, { method: "POST", body: form("wrong"), redirect: "manual", headers: { "Content-Type": "application/x-www-form-urlencoded" } });
+assert.equal(a.status, 401);
+// right key -> redirect with code + state
+a = await fetch(meta.authorization_endpoint, { method: "POST", body: form("mcp-secret"), redirect: "manual", headers: { "Content-Type": "application/x-www-form-urlencoded" } });
+assert.equal(a.status, 302); const loc = new URL(a.headers.get("location")!);
+assert.equal(loc.origin + loc.pathname, redirect); assert.equal(loc.searchParams.get("state"), "xyz");
+const code = loc.searchParams.get("code")!;
+const tok = (extra: Record<string, string>) => fetch(meta.token_endpoint, { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ client_id: reg.client_id, ...extra }) });
+assert.equal((await tok({ grant_type: "authorization_code", code, redirect_uri: redirect, code_verifier: "wrong" + verifier })).status, 400, "bad PKCE");
+const t: any = await (await tok({ grant_type: "authorization_code", code, redirect_uri: redirect, code_verifier: verifier })).json();
+assert(t.access_token && t.refresh_token && t.token_type === "Bearer");
+const r2: any = await (await tok({ grant_type: "refresh_token", refresh_token: t.refresh_token })).json();
+assert(r2.access_token);
+assert.equal((await tok({ grant_type: "refresh_token", refresh_token: t.access_token })).status, 400, "access token is not a refresh token");
+
+// the OAuth token works on the MCP endpoint, a tampered one does not
+const oc = new Client({ name: "gemini", version: "1" });
+await oc.connect(new StreamableHTTPClientTransport(mcpUrl, { requestInit: { headers: { Authorization: `Bearer ${r2.access_token}` } } }));
+const who: any = await oc.callTool({ name: "whoami", arguments: {} });
+assert.match(who.content[0].text, /mominx/); await oc.close();
+assert.equal((await fetch(mcpUrl, { method: "POST", headers: { Authorization: `Bearer ${t.access_token}x` } })).status, 401);
+console.log("oauth ok: discovery, DCR, consent, PKCE, token, refresh, mcp call");
 
 await client.close(); app.close(); fake.close(); console.log("ALL PASSED");

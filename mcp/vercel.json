@@ -1,5 +1,14 @@
 {
-  "functions": { "api/mcp.ts": { "maxDuration": 60 } },
-  "rewrites": [{ "source": "/mcp", "destination": "/api/mcp" }, { "source": "/", "destination": "/api/mcp" }],
+  "functions": { "api/mcp.ts": { "maxDuration": 60 }, "api/oauth.ts": { "maxDuration": 10 } },
+  "rewrites": [
+    { "source": "/.well-known/oauth-protected-resource/:p*", "destination": "/api/oauth?route=protected-resource" },
+    { "source": "/.well-known/oauth-authorization-server/:p*", "destination": "/api/oauth?route=metadata" },
+    { "source": "/.well-known/openid-configuration/:p*", "destination": "/api/oauth?route=metadata" },
+    { "source": "/authorize", "destination": "/api/oauth?route=authorize" },
+    { "source": "/token", "destination": "/api/oauth?route=token" },
+    { "source": "/register", "destination": "/api/oauth?route=register" },
+    { "source": "/mcp", "destination": "/api/mcp" },
+    { "source": "/", "destination": "/api/mcp" }
+  ],
   "ignoreCommand": "git diff --quiet HEAD^ HEAD -- ."
 }
