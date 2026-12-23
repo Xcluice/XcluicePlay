@@ -1,5 +1,5 @@
 {
-  "functions": { "api/mcp.ts": { "maxDuration": 300, "memory": 1024 } },
+  "functions": { "api/mcp.ts": { "maxDuration": 60 } },
   "rewrites": [{ "source": "/mcp", "destination": "/api/mcp" }, { "source": "/", "destination": "/api/mcp" }],
   "ignoreCommand": "git diff --quiet HEAD^ HEAD -- ."
 }
