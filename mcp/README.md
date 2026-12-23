@@ -25,3 +25,6 @@ Only apps owned by the developer account can be changed (Supabase row-level secu
 
 ## Develop
 `npm install && npm test` runs an end-to-end test against a fake Supabase.
+
+## Connect
+Add this URL as a custom MCP connector, with header `Authorization: Bearer <MCP_API_KEY>`.
