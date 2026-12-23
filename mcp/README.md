@@ -34,3 +34,5 @@ Only apps owned by the developer account can be changed (Supabase row-level secu
 Give the connector the URL `https://<project>.vercel.app/mcp`. It discovers OAuth by itself; approve once with your key.
 
 OAuth client for connector forms: client id `xcluice-play-mcp`, secret in Vercel (`OAUTH_CLIENT_SECRET`).
+
+Developer login is configured via `DEV_EMAIL` / `DEV_PASSWORD` in Vercel.
