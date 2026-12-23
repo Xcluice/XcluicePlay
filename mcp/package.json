@@ -1,0 +1,20 @@
+{
+  "name": "xcluiceplay-mcp",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "MCP server that lets agents publish, update and delete Xcluice Play releases",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "tsx test/e2e.ts"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.3",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "tsx": "^4.19.0",
+    "typescript": "7.1.2"
+  }
+}

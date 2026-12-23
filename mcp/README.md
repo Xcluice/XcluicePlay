@@ -1,0 +1,27 @@
+# Xcluice Play developer MCP
+
+Lets an agent publish, update and delete apps on Xcluice Play, signed in as the Xcluice developer account.
+It does exactly what the Android app's developer screen does: APKs/icons/screenshots go to the Supabase
+`play-assets` bucket and the listing is a row in `play_apps`. No GitHub token involved.
+
+Endpoint: `https://<project>.vercel.app/mcp` (Streamable HTTP, `Authorization: Bearer <MCP_API_KEY>`)
+
+## Tools
+| Tool | What it does |
+|---|---|
+| `upload_release` | New app (name + package_name + APK) or a new version of an existing app (`app_id`). Old APK is cleaned up. 50 MB limit. |
+| `update_release` | Edit version, notes (replace/append), name, summary, tab, category, tags, icon, screenshots; swap the APK. |
+| `delete_release` | Remove an app, its listing and files (needs `confirm` = app id). |
+| `list_apps`, `get_app`, `whoami` | Read. |
+| `list_files`, `delete_file` | Tidy storage; refuses files an app still uses. |
+
+APK/icon/screenshot are given as an `https` `url` (preferred) or `base64`. A failed upload leaves nothing behind.
+Only apps owned by the developer account can be changed (Supabase row-level security enforces it too).
+
+## Environment variables (Vercel)
+- `MCP_API_KEY` secret for MCP clients. Server refuses everything if unset.
+- `DEV_EMAIL`, `DEV_PASSWORD` login of the developer account (mominx).
+- Optional: `SUPABASE_URL`, `SUPABASE_PUBLISHABLE_KEY` (default to the project the app uses).
+
+## Develop
+`npm install && npm test` runs an end-to-end test against a fake Supabase.
