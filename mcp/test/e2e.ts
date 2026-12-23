@@ -8,6 +8,7 @@ const UID = "uid-mominx";
 const apps: any[] = [];
 const devs = [{ id: UID, username: "mominx", company_name: "MominX", logo_url: "" }];
 const files = new Map<string, number>();
+const blobs = new Map<string, Buffer>();
 let logins = 0;
 const json = (res: http.ServerResponse, code: number, b?: unknown) => { res.writeHead(code, { "Content-Type": "application/json" }); res.end(b === undefined ? "" : JSON.stringify(b)); };
 const match = (row: any, q: URLSearchParams) => [...q].every(([k, v]) => !v.startsWith("eq.") || String(row[k]) === decodeURIComponent(v.slice(3)));
@@ -20,6 +21,8 @@ const fake = http.createServer(async (req, res) => {
     if (url.searchParams.get("grant_type") === "password" && b.password !== "pw") return json(res, 400, { error_description: "Invalid login credentials" });
     return json(res, 200, { access_token: "jwt", refresh_token: "r", expires_in: 3600, user: { id: UID } });
   }
+  if (req.method === "GET" && p.startsWith("/storage/v1/object/public/")) { const b = blobs.get(decodeURIComponent(p.replace("/storage/v1/object/public/play-assets/", ""))); if (!b) return json(res, 404, { message: "not found" }); res.writeHead(206, { "Content-Range": `bytes 0-3/${b.length}` }); return res.end(b.subarray(0, 4)); }
+  if (req.method === "PUT" && p.startsWith("/storage/v1/object/upload/sign/")) { const k = decodeURIComponent(p.replace("/storage/v1/object/upload/sign/play-assets/", "")); if (url.searchParams.get("token") !== "t1" || !req.headers.apikey) return json(res, 401, { message: "bad token" }); files.set(k, raw.length); blobs.set(k, raw); return json(res, 200, { Key: k }); }
   if (req.headers.authorization !== "Bearer jwt" || !req.headers.apikey) return json(res, 401, { message: "JWT invalid" });
   const body = raw.length && req.headers["content-type"]?.includes("json") ? JSON.parse(raw.toString()) : undefined;
   let m: RegExpExecArray | null;
@@ -31,6 +34,9 @@ const fake = http.createServer(async (req, res) => {
     if (req.method === "PATCH") { hit.forEach((r) => Object.assign(r, body)); return json(res, 200, hit); }
     if (req.method === "DELETE") { hit.forEach((r) => t.splice(t.indexOf(r), 1)); return json(res, 200, hit); }
   }
+  if (req.method === "POST" && (m = /^\/storage\/v1\/object\/upload\/sign\/play-assets\/(.+)$/.exec(p))) return json(res, 200, { url: `/object/upload/sign/play-assets/${m[1]}?token=t1` });
+  if (req.method === "PUT" && (m = /^\/storage\/v1\/object\/upload\/sign\/play-assets\/(.+)$/.exec(p))) { if (url.searchParams.get("token") !== "t1" || !req.headers.apikey) return json(res, 401, { message: "bad token" }); const k = decodeURIComponent(m[1]); files.set(k, raw.length); blobs.set(k, raw); return json(res, 200, { Key: k }); }
+  if (req.method === "GET" && (m = /^\/storage\/v1\/object\/public\/play-assets\/(.+)$/.exec(p))) { const b = blobs.get(decodeURIComponent(m[1])); if (!b) return json(res, 404, { message: "not found" }); res.writeHead(206, { "Content-Range": `bytes 0-3/${b.length}` }); return res.end(b.subarray(0, 4)); }
   if (req.method === "POST" && p.startsWith("/storage/v1/object/list/")) { const pre = JSON.parse(raw.toString()).prefix; return json(res, 200, [...files].filter(([k]) => k.startsWith(pre + "/")).map(([k, s]) => ({ id: k, name: k.split("/").pop(), metadata: { size: s }, created_at: "now" }))); }
   if (req.method === "POST" && (m = /^\/storage\/v1\/object\/play-assets\/(.+)$/.exec(p))) { files.set(decodeURIComponent(m[1]), raw.length); return json(res, 200, { Key: m[1] }); }
   if (req.method === "DELETE" && p === "/storage/v1/object/play-assets") { for (const k of body.prefixes) files.delete(k); return json(res, 200, []); }
@@ -106,6 +112,24 @@ r = await call("delete_release", { app_id: id, confirm: id }); assert(!r.err, r.
 console.log("delete ok:", r.text.replace(/\s+/g, " "));
 assert.equal(logins, 1, "session reused across calls");
 
+
+// ---- direct upload: get link -> PUT file -> upload_release with the public url ----
+r = await call("get_upload_url", { kind: "apk", filename_hint: "v3" });
+assert(!r.err, r.text); assert.match(r.data.upload_url, /token=t1/); assert(r.data.apikey);
+const bigApk = Buffer.concat([Buffer.from("PK"), Buffer.alloc(5 * 1024 * 1024, 9)]);
+let put = await fetch(r.data.upload_url, { method: "PUT", headers: { apikey: r.data.apikey, "Content-Type": r.data.content_type }, body: bigApk });
+assert.equal(put.status, 200);
+// not uploaded yet -> clear error
+let missing = await call("get_upload_url", {}); 
+let nf = await call("upload_release", { version: "v3.0.0", name: "Big", package_name: "com.x.big", apk: { url: missing.data.public_url } });
+assert(nf.err && /not found/.test(nf.text), nf.text);
+let big = await call("upload_release", { version: "v3.0.0", name: "Big", package_name: "com.x.big", apk: { url: r.data.public_url } });
+assert(!big.err, big.text); assert.equal(big.data.app.apk_size_bytes, bigApk.length); assert.equal(big.data.app.apk_url, r.data.public_url);
+// a non-apk uploaded via the link is rejected
+const junk = await call("get_upload_url", {}); await fetch(junk.data.upload_url, { method: "PUT", headers: { apikey: junk.data.apikey }, body: Buffer.from("not an apk file") });
+let rej = await call("upload_release", { app_id: big.data.app.id, version: "v3.0.1", apk: { url: junk.data.public_url } }); assert(rej.err && /not an APK/.test(rej.text));
+assert(apps.find((a) => a.id === big.data.app.id).version_tag === "v3.0.0", "failed release changed nothing");
+console.log("direct upload ok:", (bigApk.length / 1048576).toFixed(1), "MB via signed link");
 
 // ---- OAuth (what Gemini does) ----
 import { createHash, randomBytes } from "node:crypto";

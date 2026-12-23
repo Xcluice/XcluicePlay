@@ -3,8 +3,8 @@ import { z } from "zod";
 import * as S from "./supabase.js";
 
 const fileArg = z.object({
-  url: z.string().optional().describe("https URL the server downloads from (best for APKs)"),
-  base64: z.string().optional().describe("File content as base64 (small files only)"),
+  url: z.string().optional().describe("The public_url returned by get_upload_url (after PUTting the file), or any https URL the server can download"),
+  base64: z.string().optional().describe("File content as base64 (tiny files only, under about 3 MB)"),
   content_type: z.string().optional(),
 });
 const idArg = z.string().min(1).describe("App id from list_apps");
@@ -72,12 +72,25 @@ export function buildServer() {
     return slim(rows[0]);
   }));
 
+  s.registerTool("get_upload_url", {
+    title: "Get a direct upload link",
+    description:
+      "Use this to upload an APK (or icon/screenshot) file you have locally. Returns a one-time upload_url. " +
+      "PUT the raw file bytes to it, e.g. curl -X PUT -H \"apikey: <apikey>\" -H \"Content-Type: <content_type>\" --data-binary @app.apk \"<upload_url>\". " +
+      "Then call upload_release (or update_release) with apk: { url: <public_url> }. Max 50 MB. Needs a client that can make HTTP requests from where the file is.",
+    inputSchema: { kind: z.enum(["apk", "icon", "shot"]).optional().describe("Default apk"), filename_hint: z.string().optional() },
+  }, ({ kind, filename_hint }) => run(async () => {
+    const u = await S.createSignedUpload(kind ?? "apk", undefined, filename_hint);
+    return { ...u, method: "PUT", apikey: S.publicApiKey, max_bytes: S.MAX_FILE_BYTES, expires: "about 2 hours" };
+  }));
+
   s.registerTool("upload_release", {
     title: "Upload a release",
     description:
       "Publish an APK. Without app_id it creates a new app (name and package_name required; give an icon). " +
       "With app_id it ships a new version of that app: the app's current release is replaced, its old APK is deleted " +
-      "(unless keep_old_apk) and Xcluice Play shows the new version and notes. APK limit is 50 MB.",
+      "(unless keep_old_apk) and Xcluice Play shows the new version and notes. APK limit is 50 MB. " +
+      "Give the APK as apk.url (a link, or the public_url from get_upload_url for a local file).",
     inputSchema: {
       app_id: idArg.optional(),
       version: z.string().min(1).describe("Version tag shown in the store, e.g. v1.4.0"),

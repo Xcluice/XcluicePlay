@@ -4,6 +4,7 @@
 const BASE = (process.env.SUPABASE_URL || "https://xcbqhpuvcjdmchbkrjsd.supabase.co").replace(/\/$/, "");
 // Publishable (public) key, the same one that ships inside the app.
 const ANON = process.env.SUPABASE_PUBLISHABLE_KEY || "sb_publishable_DDJhH8vB4roYrjrOxiigNQ_yfdqPhB4";
+export const publicApiKey = ANON;
 export const BUCKET = process.env.PLAY_BUCKET || "play-assets";
 export const MAX_FILE_BYTES = 50 * 1024 * 1024; // bucket limit
 export const publicBase = `${BASE}/storage/v1/object/public/${BUCKET}`;
@@ -117,12 +118,47 @@ export async function resolveBytes(src: FileSource): Promise<{ data: Uint8Array;
 
 const safe = (s: string) => s.replace(/[^A-Za-z0-9._-]+/g, "_").slice(0, 60);
 
+const kindExt = (kind: string, type = "") => (kind === "apk" ? "apk" : /png/.test(type) ? "png" : /webp/.test(type) ? "webp" : "jpg");
+
+/** One-time link so the agent can PUT a big file straight into storage (bypasses the 4.5 MB serverless body limit). */
+export async function createSignedUpload(kind: "apk" | "icon" | "shot", ext?: string, hint = "") {
+  const s = await getSession();
+  const name = `${kind}_${Date.now()}${hint ? "_" + safe(hint) : ""}.${ext || kindExt(kind)}`;
+  const path = `uploads/${s.userId}/${name}`;
+  const res = await fetch(`${BASE}/storage/v1/object/upload/sign/${BUCKET}/${path}`, {
+    method: "POST", headers: await headers({ "Content-Type": "application/json" }), body: "{}",
+  });
+  const j: any = await parse(res, "Create upload link");
+  const rel = String(j.url);
+  return {
+    upload_url: rel.startsWith("http") ? rel : `${BASE}/storage/v1${rel}`,
+    public_url: `${publicBase}/${path}`,
+    content_type: kind === "apk" ? "application/vnd.android.package-archive" : kind === "icon" ? "image/png" : "image/jpeg",
+  };
+}
+
+/** A file already placed in this developer's folder (via createSignedUpload): validate instead of re-uploading. */
+async function adoptUploaded(kind: string, url: string) {
+  const s = await getSession();
+  const path = pathFromUrl(url);
+  if (!path || !path.startsWith(`uploads/${s.userId}/`)) return null;
+  const head = await fetch(url, { headers: { Range: "bytes=0-3" } });
+  if (head.status === 404 || head.status === 400) throw new Error("That uploaded file was not found. Upload to the upload_url first (HTTP PUT), then call this again.");
+  if (!head.ok && head.status !== 206) throw new Error(`Could not check uploaded file (${head.status})`);
+  const magic = new Uint8Array(await head.arrayBuffer());
+  const total = Number((head.headers.get("content-range") || "").split("/")[1] || head.headers.get("content-length") || 0);
+  if (!total) throw new Error("Uploaded file is empty");
+  if (kind === "apk" && !(magic[0] === 0x50 && magic[1] === 0x4b)) throw new Error("That file is not an APK (not a zip archive)");
+  return { url, size: total };
+}
+
 /** Upload a file under uploads/<developer id>/ and return its public URL. */
 export async function uploadFor(kind: "apk" | "icon" | "shot", src: FileSource, hint = "") {
+  if (src.url) { const adopted = await adoptUploaded(kind, src.url); if (adopted) return adopted; }
   const s = await getSession();
   const { data, type } = await resolveBytes(src);
   if (kind === "apk" && !(data[0] === 0x50 && data[1] === 0x4b)) throw new Error("That file is not an APK (not a zip archive)");
-  const ext = kind === "apk" ? "apk" : /png/.test(type) ? "png" : /webp/.test(type) ? "webp" : "jpg";
+  const ext = kindExt(kind, type);
   const name = `${kind}_${Date.now()}${hint ? "_" + safe(hint) : ""}.${ext}`;
   const ctype = kind === "apk" ? "application/vnd.android.package-archive" : type;
   return { url: await storagePut(`uploads/${s.userId}/${name}`, data, ctype), size: data.byteLength };

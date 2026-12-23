@@ -14,6 +14,7 @@ On the consent page enter `MCP_API_KEY` to approve. Clients without OAuth can st
 | `upload_release` | New app (name + package_name + APK) or a new version of an existing app (`app_id`). Old APK is cleaned up. 50 MB limit. |
 | `update_release` | Edit version, notes (replace/append), name, summary, tab, category, tags, icon, screenshots; swap the APK. |
 | `delete_release` | Remove an app, its listing and files (needs `confirm` = app id). |
+| `get_upload_url` | One-time link to PUT a local APK/icon/screenshot straight into storage (no size trouble). Then pass the returned `public_url` as `apk.url`. |
 | `list_apps`, `get_app`, `whoami` | Read. |
 | `list_files`, `delete_file` | Tidy storage; refuses files an app still uses. |
 
@@ -32,7 +33,3 @@ Only apps owned by the developer account can be changed (Supabase row-level secu
 
 ## Connect
 Give the connector the URL `https://<project>.vercel.app/mcp`. It discovers OAuth by itself; approve once with your key.
-
-OAuth client for connector forms: client id `xcluice-play-mcp`, secret in Vercel (`OAUTH_CLIENT_SECRET`).
-
-Developer login is configured via `DEV_EMAIL` / `DEV_PASSWORD` in Vercel.
