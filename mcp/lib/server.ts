@@ -19,6 +19,7 @@ const slim = (r: any) => ({
   summary: r.summary, whats_new: r.whats_new, tags: r.tags, icon_url: r.icon_url, screenshots: r.screenshot_urls,
   apk_url: r.apk_download_url, apk_size_bytes: r.apk_size_bytes, developer: r.developer,
   published_at: r.published_at, updated_at: r.updated_at,
+  smart_update: !!r.delta_manifest_url, delta_manifest_url: r.delta_manifest_url || "",
 });
 
 const slug = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 40) || "app";
@@ -32,13 +33,49 @@ async function myApp(id: string) {
 
 /** Files of an app that live in our bucket (APK, icon, screenshots). */
 const ownedFiles = (r: any) =>
-  [r.apk_download_url, r.icon_url, ...(r.screenshot_urls || [])].map(S.pathFromUrl).filter((p): p is string => !!p);
+  [r.apk_download_url, r.icon_url, r.delta_manifest_url, r.delta_patch_url, ...(r.screenshot_urls || [])].map(S.pathFromUrl).filter((p): p is string => !!p);
 
 async function uploadShots(shots: z.infer<typeof fileArg>[] | undefined) {
   const urls: string[] = [];
   for (const [i, f] of (shots ?? []).slice(0, 6).entries()) urls.push((await S.uploadFor("shot", f, String(i))).url);
   return urls;
 }
+
+
+const deltaArg = z.object({
+  manifest: z.union([z.string(), z.record(z.string(), z.any())]).describe("Contents of delta-manifest.json (JSON object or string) from scripts/generate_delta_patch.py"),
+  patch: fileArg.describe("The .xpatch file (url from get_upload_url with kind=patch, or an https url)"),
+}).describe(
+  "Smart-update patch so installed users download only the difference. Generate with: python3 scripts/generate_delta_patch.py --old <previous.apk> --old-tag <vOld> --new <new.apk> --new-tag <vNew> --patch-out app.xpatch --manifest-out delta-manifest.json (script is in the XcluicePlay repo)",
+);
+
+/** Validate + store a delta (manifest + patch) so Xcluice Play can smart-update. Returns column values and files created. */
+async function storeDelta(delta: z.infer<typeof deltaArg>, apkSha256?: string) {
+  let m: any;
+  try { m = typeof delta.manifest === "string" ? JSON.parse(delta.manifest) : structuredClone(delta.manifest); } catch { throw new Error("delta.manifest is not valid JSON"); }
+  if (m.format !== "XPATCH01") throw new Error('delta manifest format must be "XPATCH01"');
+  if (!/^[0-9a-f]{64}$/i.test(m.toSha256 || "") || !(m.fullSize > 0)) throw new Error("delta manifest needs toSha256 (64 hex) and fullSize");
+  if (!Array.isArray(m.patches) || m.patches.length !== 1) throw new Error("delta manifest must contain exactly one patch entry (one .xpatch file)");
+  const e = m.patches[0];
+  if (!/^[0-9a-f]{64}$/i.test(e.fromSha256 || "") || !(e.patchSize > 0)) throw new Error("patch entry needs fromSha256 and patchSize");
+  const patch = await S.uploadFor("patch", delta.patch);
+  const created = [patch.url];
+  try {
+    if (patch.size !== e.patchSize) throw new Error(`patch file is ${patch.size} bytes but the manifest says patchSize ${e.patchSize}`);
+    const patchHash = patch.sha256 ?? (e.patchSha256 ? await S.sha256OfUrl(patch.url) : undefined);
+    if (patchHash && e.patchSha256 && patchHash !== String(e.patchSha256).toLowerCase()) throw new Error("patch file does not match patchSha256 in the manifest");
+    if (apkSha256 && apkSha256 !== String(m.toSha256).toLowerCase()) throw new Error("manifest toSha256 does not match the APK being published (patch was built for a different APK)");
+    // The app resolves the patch next to the manifest, so point the manifest at the stored file name.
+    e.patchFile = decodeURIComponent(patch.url.split("/").pop()!);
+    const man = await S.putJson("manifest", m);
+    created.push(man.url);
+    return { delta_manifest_url: man.url, delta_patch_url: patch.url, created, checked_apk_hash: !!apkSha256 };
+  } catch (err) {
+    await S.storageDelete(created.map(S.pathFromUrl).filter((p): p is string => !!p)).catch(() => {});
+    throw err;
+  }
+}
+const deltaPaths = (r: any) => [S.pathFromUrl(r.delta_manifest_url), S.pathFromUrl(r.delta_patch_url)].filter((p): p is string => !!p);
 
 export function buildServer() {
   const s = new McpServer({ name: "xcluice-play-developer", version: "2.0.0" });
@@ -79,7 +116,7 @@ export function buildServer() {
       "Use this to upload an APK (or icon/screenshot) file you have locally. Returns a one-time upload_url. " +
       "PUT the raw file bytes to it, e.g. curl -X PUT -H \"apikey: <apikey>\" -H \"Content-Type: <content_type>\" --data-binary @app.apk \"<upload_url>\". " +
       "Then call upload_release (or update_release) with apk: { url: <public_url> }. Max 50 MB. Needs a client that can make HTTP requests from where the file is.",
-    inputSchema: { kind: z.enum(["apk", "icon", "shot"]).optional().describe("Default apk"), filename_hint: z.string().optional() },
+    inputSchema: { kind: z.enum(["apk", "icon", "shot", "patch"]).optional().describe("Default apk. Use patch for a smart-update .xpatch file"), filename_hint: z.string().optional() },
   }, ({ kind, filename_hint }) => run(async () => {
     const u = await S.createSignedUpload(kind ?? "apk", undefined, filename_hint);
     return { ...u, method: "PUT", apikey: S.publicApiKey, max_bytes: S.MAX_FILE_BYTES, expires: "about 2 hours" };
@@ -102,6 +139,7 @@ export function buildServer() {
       tags: z.array(z.string()).max(8).optional(),
       icon: fileArg.optional(), screenshots: z.array(fileArg).max(6).optional(),
       keep_old_apk: z.boolean().optional(),
+      delta: deltaArg.optional(),
     },
   }, (a) => run(async () => {
     const sess = await S.getSession();
@@ -114,6 +152,8 @@ export function buildServer() {
     const apk = await S.uploadFor("apk", a.apk, a.version);
     const uploaded = [apk.url];
     try {
+      const dl = a.delta ? await storeDelta(a.delta, apk.sha256 ?? (await S.sha256OfUrl(apk.url))) : null;
+      if (dl) uploaded.push(...dl.created);
       const icon = a.icon ? await S.uploadFor("icon", a.icon) : null;
       if (icon) uploaded.push(icon.url);
       const shots = await uploadShots(a.screenshots);
@@ -122,6 +162,7 @@ export function buildServer() {
       const patch: Record<string, unknown> = {
         version_tag: a.version, apk_download_url: apk.url, apk_size_bytes: apk.size, release_page_url: apk.url,
         published_at: now, updated_at: now,
+        delta_manifest_url: dl?.delta_manifest_url ?? "", delta_patch_url: dl?.delta_patch_url ?? "",
         ...(a.whats_new !== undefined ? { whats_new: a.whats_new } : {}),
         ...(a.name ? { name: a.name } : {}), ...(a.summary !== undefined ? { summary: a.summary } : {}),
         ...(a.tab ? { tab: a.tab } : {}), ...(a.category ? { category: a.category } : {}), ...(a.tags ? { tags: a.tags } : {}),
@@ -134,6 +175,7 @@ export function buildServer() {
           S.pathFromUrl(existing.apk_download_url),
           ...(icon ? [S.pathFromUrl(existing.icon_url)] : []),
           ...(shots.length ? (existing.screenshot_urls || []).map(S.pathFromUrl) : []),
+          ...deltaPaths(existing),
         ].filter((p): p is string => !!p);
         await S.storageDelete(a.keep_old_apk ? stale.filter((p) => p !== S.pathFromUrl(existing.apk_download_url)) : stale).catch(() => {});
       } else {
@@ -147,7 +189,7 @@ export function buildServer() {
           tags: a.tags ?? [], icon_url: icon?.url ?? "", screenshot_urls: shots, ...patch,
         }))[0];
       }
-      return { created: !existing, app: slim(row) };
+      return { created: !existing, smart_update: !!dl, delta_checked_against_apk: dl?.checked_apk_hash ?? null, app: slim(row) };
     } catch (e) {
       await S.storageDelete(uploaded.map(S.pathFromUrl).filter((p): p is string => !!p)).catch(() => {});
       throw new Error(`Upload failed, nothing was changed. ${(e as Error).message}`);
@@ -166,6 +208,7 @@ export function buildServer() {
       tab: z.enum(["apps", "games"]).optional(), category: z.string().optional(), tags: z.array(z.string()).max(8).optional(),
       apk: fileArg.optional(), icon: fileArg.optional(),
       screenshots: z.array(fileArg).max(6).optional().describe("Replaces all screenshots."),
+      delta: deltaArg.optional().describe("Attach/replace the smart-update patch. Replacing the APK without a delta removes the old patch (it would no longer match)."),
     },
   }, (a) => run(async () => {
     const sess = await S.getSession();
@@ -175,6 +218,8 @@ export function buildServer() {
     let shots: string[] | null = null;
     const made = [apk?.url, icon?.url].filter(Boolean) as string[];
     try {
+      const dl = a.delta ? await storeDelta(a.delta, apk ? (apk.sha256 ?? (await S.sha256OfUrl(apk.url))) : undefined) : null;
+      if (dl) made.push(...dl.created);
       if (a.screenshots) { shots = await uploadShots(a.screenshots); made.push(...shots); }
       const patch: Record<string, unknown> = { updated_at: new Date().toISOString() };
       if (a.version !== undefined) patch.version_tag = a.version;
@@ -184,11 +229,14 @@ export function buildServer() {
       if (apk) Object.assign(patch, { apk_download_url: apk.url, apk_size_bytes: apk.size, release_page_url: apk.url, published_at: patch.updated_at });
       if (icon) patch.icon_url = icon.url;
       if (shots) patch.screenshot_urls = shots;
+      if (dl) Object.assign(patch, { delta_manifest_url: dl.delta_manifest_url, delta_patch_url: dl.delta_patch_url });
+      else if (apk) Object.assign(patch, { delta_manifest_url: "", delta_patch_url: "" });
       const row = (await S.rest("PATCH", `play_apps?id=eq.${encodeURIComponent(cur.id)}&owner_id=eq.${sess.userId}`, patch))[0];
       const stale = [
         ...(apk ? [S.pathFromUrl(cur.apk_download_url)] : []),
         ...(icon ? [S.pathFromUrl(cur.icon_url)] : []),
         ...(shots ? (cur.screenshot_urls || []).map(S.pathFromUrl) : []),
+        ...(dl || apk ? deltaPaths(cur) : []),
       ].filter((p): p is string => !!p);
       await S.storageDelete(stale).catch(() => {});
       return { changed: Object.keys(patch).filter((k) => k !== "updated_at"), app: slim(row) };

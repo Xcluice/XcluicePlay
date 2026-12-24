@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 // Talks to the Xcluice Play Supabase project exactly like the Android app does:
 // signs in as the developer account, then uses RLS-protected REST + Storage.
 
@@ -118,10 +119,10 @@ export async function resolveBytes(src: FileSource): Promise<{ data: Uint8Array;
 
 const safe = (s: string) => s.replace(/[^A-Za-z0-9._-]+/g, "_").slice(0, 60);
 
-const kindExt = (kind: string, type = "") => (kind === "apk" ? "apk" : /png/.test(type) ? "png" : /webp/.test(type) ? "webp" : "jpg");
+const kindExt = (kind: string, type = "") => (kind === "apk" ? "apk" : kind === "patch" ? "xpatch" : kind === "manifest" ? "json" : /png/.test(type) ? "png" : /webp/.test(type) ? "webp" : "jpg");
 
 /** One-time link so the agent can PUT a big file straight into storage (bypasses the 4.5 MB serverless body limit). */
-export async function createSignedUpload(kind: "apk" | "icon" | "shot", ext?: string, hint = "") {
+export async function createSignedUpload(kind: "apk" | "icon" | "shot" | "patch", ext?: string, hint = "") {
   const s = await getSession();
   const name = `${kind}_${Date.now()}${hint ? "_" + safe(hint) : ""}.${ext || kindExt(kind)}`;
   const path = `uploads/${s.userId}/${name}`;
@@ -133,12 +134,12 @@ export async function createSignedUpload(kind: "apk" | "icon" | "shot", ext?: st
   return {
     upload_url: rel.startsWith("http") ? rel : `${BASE}/storage/v1${rel}`,
     public_url: `${publicBase}/${path}`,
-    content_type: kind === "apk" ? "application/vnd.android.package-archive" : kind === "icon" ? "image/png" : "image/jpeg",
+    content_type: kind === "apk" ? "application/vnd.android.package-archive" : kind === "patch" ? "application/octet-stream" : kind === "icon" ? "image/png" : "image/jpeg",
   };
 }
 
 /** A file already placed in this developer's folder (via createSignedUpload): validate instead of re-uploading. */
-async function adoptUploaded(kind: string, url: string) {
+async function adoptUploaded(kind: string, url: string): Promise<{ url: string; size: number; sha256?: string } | null> {
   const s = await getSession();
   const path = pathFromUrl(url);
   if (!path || !path.startsWith(`uploads/${s.userId}/`)) return null;
@@ -149,17 +150,37 @@ async function adoptUploaded(kind: string, url: string) {
   const total = Number((head.headers.get("content-range") || "").split("/")[1] || head.headers.get("content-length") || 0);
   if (!total) throw new Error("Uploaded file is empty");
   if (kind === "apk" && !(magic[0] === 0x50 && magic[1] === 0x4b)) throw new Error("That file is not an APK (not a zip archive)");
+  if (kind === "patch" && !(magic[0] === 0x1f && magic[1] === 0x8b)) throw new Error("That file is not an .xpatch (expected a gzip stream from generate_delta_patch.py)");
   return { url, size: total };
 }
 
 /** Upload a file under uploads/<developer id>/ and return its public URL. */
-export async function uploadFor(kind: "apk" | "icon" | "shot", src: FileSource, hint = "") {
+export async function uploadFor(kind: "apk" | "icon" | "shot" | "patch", src: FileSource, hint = ""): Promise<{ url: string; size: number; sha256?: string }> {
   if (src.url) { const adopted = await adoptUploaded(kind, src.url); if (adopted) return adopted; }
   const s = await getSession();
   const { data, type } = await resolveBytes(src);
   if (kind === "apk" && !(data[0] === 0x50 && data[1] === 0x4b)) throw new Error("That file is not an APK (not a zip archive)");
   const ext = kindExt(kind, type);
   const name = `${kind}_${Date.now()}${hint ? "_" + safe(hint) : ""}.${ext}`;
+  if (kind === "patch" && !(data[0] === 0x1f && data[1] === 0x8b)) throw new Error("That file is not an .xpatch (expected a gzip stream from generate_delta_patch.py)");
   const ctype = kind === "apk" ? "application/vnd.android.package-archive" : type;
-  return { url: await storagePut(`uploads/${s.userId}/${name}`, data, ctype), size: data.byteLength };
+  const sha256 = createHash("sha256").update(data).digest("hex");
+  return { url: await storagePut(`uploads/${s.userId}/${name}`, data, ctype), size: data.byteLength, sha256 };
+}
+
+/** Store a small JSON file next to the other uploads (used for delta-manifest.json). */
+export async function putJson(kind: string, obj: unknown) {
+  const s = await getSession();
+  const data = new TextEncoder().encode(JSON.stringify(obj, null, 2));
+  const path = `uploads/${s.userId}/${kind}_${Date.now()}.json`;
+  return { url: await storagePut(path, data, "application/json"), path };
+}
+
+/** SHA-256 of a file already in storage (used to verify a patch against an APK that was uploaded via a signed link). */
+export async function sha256OfUrl(url: string): Promise<string> {
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`Could not read stored file to verify it (${res.status})`);
+  const len = Number(res.headers.get("content-length") || 0);
+  if (len > MAX_FILE_BYTES) throw new Error("Stored file is larger than the 50 MB limit");
+  return createHash("sha256").update(new Uint8Array(await res.arrayBuffer())).digest("hex");
 }

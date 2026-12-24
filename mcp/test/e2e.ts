@@ -1,4 +1,6 @@
 import http from "node:http";
+import { createHash, randomBytes } from "node:crypto";
+import { gzipSync } from "node:zlib";
 import assert from "node:assert/strict";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
@@ -24,7 +26,7 @@ const fake = http.createServer(async (req, res) => {
     if (url.searchParams.get("grant_type") === "password" && b.password !== "pw") return json(res, 400, { error_description: "Invalid login credentials" });
     return json(res, 200, { access_token: "jwt", refresh_token: "r", expires_in: 3600, user: { id: UID } });
   }
-  if (req.method === "GET" && p.startsWith("/storage/v1/object/public/")) { const b = blobs.get(decodeURIComponent(p.replace("/storage/v1/object/public/play-assets/", ""))); if (!b) return json(res, 404, { message: "not found" }); res.writeHead(206, { "Content-Range": `bytes 0-3/${b.length}` }); return res.end(b.subarray(0, 4)); }
+  if (req.method === "GET" && p.startsWith("/storage/v1/object/public/")) { const b = blobs.get(decodeURIComponent(p.replace("/storage/v1/object/public/play-assets/", ""))); if (!b) return json(res, 404, { message: "not found" }); if (!req.headers.range) { res.writeHead(200, { "Content-Length": b.length }); return res.end(b); } res.writeHead(206, { "Content-Range": `bytes 0-3/${b.length}` }); return res.end(b.subarray(0, 4)); }
   if (req.method === "PUT" && p.startsWith("/storage/v1/object/upload/sign/")) { const k = decodeURIComponent(p.replace("/storage/v1/object/upload/sign/play-assets/", "")); if (url.searchParams.get("token") !== "t1" || !req.headers.apikey) return json(res, 401, { message: "bad token" }); files.set(k, raw.length); blobs.set(k, raw); return json(res, 200, { Key: k }); }
   if (req.headers.authorization !== "Bearer jwt" || !req.headers.apikey) return json(res, 401, { message: "JWT invalid" });
   const body = raw.length && req.headers["content-type"]?.includes("json") ? JSON.parse(raw.toString()) : undefined;
@@ -42,8 +44,8 @@ const fake = http.createServer(async (req, res) => {
   if (req.method === "PUT" && (m = /^\/storage\/v1\/object\/upload\/sign\/play-assets\/(.+)$/.exec(p))) { if (url.searchParams.get("token") !== "t1" || !req.headers.apikey) return json(res, 401, { message: "bad token" }); const k = decodeURIComponent(m[1]); files.set(k, raw.length); blobs.set(k, raw); return json(res, 200, { Key: k }); }
   if (req.method === "GET" && (m = /^\/storage\/v1\/object\/public\/play-assets\/(.+)$/.exec(p))) { const b = blobs.get(decodeURIComponent(m[1])); if (!b) return json(res, 404, { message: "not found" }); res.writeHead(206, { "Content-Range": `bytes 0-3/${b.length}` }); return res.end(b.subarray(0, 4)); }
   if (req.method === "POST" && p.startsWith("/storage/v1/object/list/")) { const pre = JSON.parse(raw.toString()).prefix; return json(res, 200, [...files].filter(([k]) => k.startsWith(pre + "/")).map(([k, s]) => ({ id: k, name: k.split("/").pop(), metadata: { size: s }, created_at: "now" }))); }
-  if (req.method === "POST" && (m = /^\/storage\/v1\/object\/play-assets\/(.+)$/.exec(p))) { files.set(decodeURIComponent(m[1]), raw.length); return json(res, 200, { Key: m[1] }); }
-  if (req.method === "DELETE" && p === "/storage/v1/object/play-assets") { for (const k of body.prefixes) files.delete(k); return json(res, 200, []); }
+  if (req.method === "POST" && (m = /^\/storage\/v1\/object\/play-assets\/(.+)$/.exec(p))) { files.set(decodeURIComponent(m[1]), raw.length); blobs.set(decodeURIComponent(m[1]), raw); return json(res, 200, { Key: m[1] }); }
+  if (req.method === "DELETE" && p === "/storage/v1/object/play-assets") { for (const k of body.prefixes) { files.delete(k); blobs.delete(k); } return json(res, 200, []); }
   json(res, 404, { message: `no route ${req.method} ${p}` });
 });
 await new Promise<void>((r) => fake.listen(0, r));
@@ -142,6 +144,57 @@ assert(r.data.filter((a: any) => a.tab === "apps").length > 0, "apps tab spotlig
 r = await call("reset_real_app", { app_id: "jetstrike" }); assert(!r.err && r.data.had_overrides);
 console.log("curation ok");
 
+// ---- smart update (.xpatch) for developer apps ----
+const sha = (b: Buffer) => createHash("sha256").update(b).digest("hex");
+const mkApk = (fill: number, n = 4000) => Buffer.concat([Buffer.from("PK"), Buffer.alloc(n, fill)]);
+const apkA = mkApk(1), apkB = mkApk(2);
+const patchBytes = gzipSync(Buffer.from("fake patch payload ".repeat(20)));
+const manifest = (over: any = {}) => ({ format: "XPATCH01", versionTag: "v4.1.0", toSha256: sha(apkB), fullSize: apkB.length, patches: [{ fromTag: "v4.0.0", fromSha256: sha(apkA), patchFile: "XcluicePlay-delta.xpatch", patchSize: patchBytes.length, patchSha256: sha(patchBytes), ...over }] });
+const b64 = (b: Buffer) => b.toString("base64");
+
+r = await call("upload_release", { version: "v4.0.0", name: "Smart", package_name: "com.x.smart", apk: { base64: b64(apkA) } });
+assert(!r.err, r.text); assert.equal(r.data.smart_update, false); const sid = r.data.app.id;
+
+// new version with a matching patch -> smart_update on, manifest rewritten to sit beside the stored patch
+r = await call("upload_release", { app_id: sid, version: "v4.1.0", apk: { base64: b64(apkB) }, delta: { manifest: manifest(), patch: { base64: b64(patchBytes) } } });
+assert(!r.err, r.text); assert.equal(r.data.smart_update, true); assert.equal(r.data.delta_checked_against_apk, true);
+const row = apps.find((a) => a.id === sid);
+assert(row.delta_manifest_url && row.delta_patch_url);
+const mPath = decodeURIComponent(row.delta_manifest_url.split("/play-assets/")[1]), pPath = decodeURIComponent(row.delta_patch_url.split("/play-assets/")[1]);
+assert.equal(mPath.split("/").slice(0, -1).join("/"), pPath.split("/").slice(0, -1).join("/"), "manifest and patch share a folder (app resolves patch next to manifest)");
+const stored = JSON.parse(blobs.get(mPath)!.toString()); assert.equal(stored.patches[0].patchFile, pPath.split("/").pop());
+assert(files.has(mPath) && files.has(pPath));
+console.log("xpatch ok:", stored.patches[0].patchFile, `${patchBytes.length}B patch for ${apkB.length}B apk`);
+
+// wrong APK hash / wrong size / not gzip are rejected and leave nothing behind
+const before = files.size;
+r = await call("upload_release", { app_id: sid, version: "v4.2.0", apk: { base64: b64(mkApk(3)) }, delta: { manifest: manifest(), patch: { base64: b64(patchBytes) } } });
+assert(r.err && /does not match the APK/.test(r.text), r.text); assert.equal(files.size, before, "nothing stored on failure"); assert.equal(apps.find((a) => a.id === sid).version_tag, "v4.1.0");
+r = await call("update_release", { app_id: sid, delta: { manifest: manifest({ patchSize: 5 }), patch: { base64: b64(patchBytes) } } }); assert(r.err && /patchSize/.test(r.text)); assert.equal(files.size, before);
+r = await call("update_release", { app_id: sid, delta: { manifest: manifest(), patch: { base64: b64(Buffer.from("plain text")) } } }); assert(r.err && /not an .xpatch/.test(r.text)); assert.equal(files.size, before);
+r = await call("update_release", { app_id: sid, delta: { manifest: { ...manifest(), format: "nope" }, patch: { base64: b64(patchBytes) } } }); assert(r.err && /XPATCH01/.test(r.text));
+
+// delta via the direct-upload link path (APK + patch never pass through the server body)
+const lk = await call("get_upload_url", { kind: "patch" });
+await fetch(lk.data.upload_url, { method: "PUT", headers: { apikey: lk.data.apikey }, body: patchBytes });
+const lkApk = await call("get_upload_url", { kind: "apk" });
+await fetch(lkApk.data.upload_url, { method: "PUT", headers: { apikey: lkApk.data.apikey }, body: apkB });
+r = await call("upload_release", { app_id: sid, version: "v4.1.1", apk: { url: lkApk.data.public_url }, delta: { manifest: JSON.stringify(manifest()), patch: { url: lk.data.public_url } } });
+assert(!r.err, r.text); assert.equal(r.data.smart_update, true); assert.equal(r.data.delta_checked_against_apk, true, "hash checked even for link uploads");
+assert(!files.has(mPath) && !files.has(pPath), "old patch + manifest cleaned up");
+
+// shipping a new APK without a patch clears the old (now wrong) one
+const oldDelta = apps.find((a) => a.id === sid).delta_patch_url;
+r = await call("upload_release", { app_id: sid, version: "v4.2.0", apk: { base64: b64(mkApk(9)) } });
+assert(!r.err, r.text); assert.equal(r.data.smart_update, false); assert.equal(apps.find((a) => a.id === sid).delta_manifest_url, "");
+assert(!files.has(decodeURIComponent(oldDelta.split("/play-assets/")[1])), "stale patch removed");
+
+// delete removes everything including delta files
+r = await call("upload_release", { app_id: sid, version: "v4.3.0", apk: { base64: b64(apkB) }, delta: { manifest: manifest(), patch: { base64: b64(patchBytes) } } }); assert(!r.err, r.text);
+r = await call("delete_release", { app_id: sid, confirm: sid }); assert(!r.err, r.text);
+assert.equal([...files.keys()].filter((k) => k.includes("manifest_") || k.includes("patch_")).length, 0, "delta files deleted with the app");
+console.log("smart-update flow ok");
+
 // ---- direct upload: get link -> PUT file -> upload_release with the public url ----
 r = await call("get_upload_url", { kind: "apk", filename_hint: "v3" });
 assert(!r.err, r.text); assert.match(r.data.upload_url, /token=t1/); assert(r.data.apikey);
@@ -161,7 +214,7 @@ assert(apps.find((a) => a.id === big.data.app.id).version_tag === "v3.0.0", "fai
 console.log("direct upload ok:", (bigApk.length / 1048576).toFixed(1), "MB via signed link");
 
 // ---- OAuth (what Gemini does) ----
-import { createHash, randomBytes } from "node:crypto";
+
 const origin = mcpUrl.origin;
 const ch = await fetch(mcpUrl, { method: "POST" });
 assert.equal(ch.status, 401);

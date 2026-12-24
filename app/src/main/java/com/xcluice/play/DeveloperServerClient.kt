@@ -287,6 +287,9 @@ object DeveloperServerClient {
                 ownerId = ownerId
             )
 
+            // Smart-update patch published with the release (the .xpatch sits next to this manifest)
+            val deltaManifestUrl = obj.optString("deltaManifestUrl", "").ifBlank { obj.optString("delta_manifest_url", "") }.ifBlank { null }
+
             val releaseInfo = LiveReleaseInfo(
                 versionTag = version,
                 releaseName = name,
@@ -296,7 +299,8 @@ object DeveloperServerClient {
                 apkSizeBytes = apkSize,
                 publishedAt = publishedAt,
                 screenshotUrls = shots,
-                releasePageUrl = releasePage
+                releasePageUrl = releasePage,
+                deltaManifestUrl = deltaManifestUrl
             )
 
             parsed.add(storeApp to releaseInfo)

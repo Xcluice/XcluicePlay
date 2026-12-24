@@ -14,10 +14,6 @@ On the consent page enter `MCP_API_KEY` to approve. Clients without OAuth can st
 | `upload_release` | New app (name + package_name + APK) or a new version of an existing app (`app_id`). Old APK is cleaned up. 50 MB limit. |
 | `update_release` | Edit version, notes (replace/append), name, summary, tab, category, tags, icon, screenshots; swap the APK. |
 | `delete_release` | Remove an app, its listing and files (needs `confirm` = app id). |
-| `list_real_apps` | Every app as users see it: tags, description, category, spotlight card settings (built-in apps are read from the app source, your edits merged on top). |
-| `update_real_app` | Edit tags, description, name, category, tab, screenshots, icon, order, hide/show and the featured card (badge, headline, gradient colours) of any app, no release needed. |
-| `set_spotlight` | Replace the Spotlight Releases / Featured Games cards for a tab in one call. |
-| `reset_real_app`, `list_overrides` | Undo edits / see them all. |
 | `list_apps`, `get_app`, `whoami` | Read. |
 | `list_files`, `delete_file` | Tidy storage; refuses files an app still uses. |
 
@@ -36,6 +32,3 @@ Only apps owned by the developer account can be changed (Supabase row-level secu
 
 ## Connect
 Give the connector the URL `https://<project>.vercel.app/mcp`. It discovers OAuth by itself; approve once with your key.
-
-## Store curation
-Edits are rows in the Supabase `play_overrides` table (public read, only the `mominx` account can write). Xcluice Play v1.8.9+ reads it on launch and pull-to-refresh.
