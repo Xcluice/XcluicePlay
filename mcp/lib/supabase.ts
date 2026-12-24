@@ -52,10 +52,10 @@ async function parse(res: Response, what: string) {
   return text ? JSON.parse(text) : undefined;
 }
 
-export async function rest(method: string, path: string, body?: unknown) {
+export async function rest(method: string, path: string, body?: unknown, prefer = "return=representation") {
   const res = await fetch(`${BASE}/rest/v1/${path}`, {
     method,
-    headers: await headers({ "Content-Type": "application/json", Prefer: "return=representation" }),
+    headers: await headers({ "Content-Type": "application/json", Prefer: prefer }),
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   return parse(res, `${method} ${path.split("?")[0]}`);

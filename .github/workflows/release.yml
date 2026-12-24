@@ -52,7 +52,7 @@ jobs:
           APK=$(ls app/build/outputs/apk/release/*.apk | head -n 1)
           ls -lh "$APK"
           cp "$APK" XcluicePlay-release.apk
-          NEW_TAG="${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.8.8' }}"
+          NEW_TAG="${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.8.9' }}"
 
           PREV_TAG=$(curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" \
             "https://api.github.com/repos/${{ github.repository }}/releases/latest" \
@@ -76,13 +76,13 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.8.8' }}
-          name: Xcluice Play ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.8.8' }}
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.8.9' }}
+          name: Xcluice Play ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.8.9' }}
           fail_on_unmatched_files: false
           body: |
-            - Restored direct GitHub Releases fetching and automatic Xcluice/* repo discovery (ETag 304 conditional requests with 1-min release / 2-min discovery cooldown) instead of waiting on the delayed catalog.json cron
-            - Installed apps and newly published Xcluice apps now check GitHub Releases directly on startup and pull-to-refresh
-            - Kept all v1.8.7 fixes (release APK preference, no cached "Unavailable" errors, build-tag/versionCode update detection, installer session cleanup, HTTP 416 retry, bounded bitmap cache)
+            - Store listings (tags, descriptions, categories, spotlight / featured cards, order, hiding) can now be changed remotely from the Xcluice developer MCP, with no app update needed
+            - Spotlight Releases and Featured Games now follow the remote card settings; empty sections are hidden
+            - Kept all v1.8.8 fixes (direct GitHub Releases fetching, repo auto-discovery with ETag 304)
           files: |
             XcluicePlay-release.apk
             XcluicePlay-delta.xpatch

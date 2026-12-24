@@ -6,6 +6,8 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 // ---- fake Supabase (auth + PostgREST + Storage, with the same owner rule as RLS) ----
 const UID = "uid-mominx";
 const apps: any[] = [];
+const overrides: any[] = [];
+import { readFileSync } from "node:fs";
 const devs = [{ id: UID, username: "mominx", company_name: "MominX", logo_url: "" }];
 const files = new Map<string, number>();
 const blobs = new Map<string, Buffer>();
@@ -15,6 +17,7 @@ const match = (row: any, q: URLSearchParams) => [...q].every(([k, v]) => !v.star
 const fake = http.createServer(async (req, res) => {
   const url = new URL(req.url!, "http://x"); const p = url.pathname;
   const chunks: Buffer[] = []; for await (const c of req) chunks.push(c as Buffer); const raw = Buffer.concat(chunks);
+  if (p === "/fixture/StoreCatalog.kt") { res.writeHead(200); return res.end(readFileSync(new URL("./StoreCatalog.fixture.kt", import.meta.url))); }
   if (p === "/dl/app.apk") { res.writeHead(200); return res.end(Buffer.concat([Buffer.from("PK"), Buffer.alloc(3000, 1)])); }
   if (p === "/auth/v1/token") {
     const b = JSON.parse(raw.toString()); logins++;
@@ -26,10 +29,11 @@ const fake = http.createServer(async (req, res) => {
   if (req.headers.authorization !== "Bearer jwt" || !req.headers.apikey) return json(res, 401, { message: "JWT invalid" });
   const body = raw.length && req.headers["content-type"]?.includes("json") ? JSON.parse(raw.toString()) : undefined;
   let m: RegExpExecArray | null;
-  if ((m = /^\/rest\/v1\/(play_apps|play_developers)$/.exec(p))) {
-    const t = m[1] === "play_apps" ? apps : devs;
+  if ((m = /^\/rest\/v1\/(play_apps|play_developers|play_overrides)$/.exec(p))) {
+    const t = m[1] === "play_apps" ? apps : m[1] === "play_overrides" ? overrides : devs;
+    if (m[1] === "play_overrides" && req.method === "POST") { if (req.headers.authorization !== "Bearer jwt") return json(res, 403, { message: "RLS" }); const i = overrides.findIndex((r) => r.app_id === body.app_id); if (i >= 0) overrides[i] = { ...overrides[i], ...body }; else overrides.push({ ...body }); return json(res, 201, [overrides.find((r) => r.app_id === body.app_id)]); }
     if (req.method === "GET") return json(res, 200, t.filter((r) => match(r, url.searchParams)));
-    if (req.method === "POST") { if (body.owner_id !== UID) return json(res, 403, { message: "RLS" }); t.push({ ...body }); return json(res, 201, [body]); }
+    if (req.method === "POST") { if (m[1] === "play_apps" && body.owner_id !== UID) return json(res, 403, { message: "RLS" }); t.push({ ...body }); return json(res, 201, [body]); }
     const hit = t.filter((r) => match(r, url.searchParams));
     if (req.method === "PATCH") { hit.forEach((r) => Object.assign(r, body)); return json(res, 200, hit); }
     if (req.method === "DELETE") { hit.forEach((r) => t.splice(t.indexOf(r), 1)); return json(res, 200, hit); }
@@ -44,7 +48,7 @@ const fake = http.createServer(async (req, res) => {
 });
 await new Promise<void>((r) => fake.listen(0, r));
 const fakeUrl = `http://127.0.0.1:${(fake.address() as any).port}`;
-Object.assign(process.env, { SUPABASE_URL: fakeUrl, DEV_EMAIL: "dev@x.com", DEV_PASSWORD: "pw", MCP_API_KEY: "mcp-secret", ALLOW_INSECURE_ASSET_URL: "1" });
+Object.assign(process.env, { APP_SOURCE_URL: `${fakeUrl}/fixture/StoreCatalog.kt`, SUPABASE_URL: fakeUrl, DEV_EMAIL: "dev@x.com", DEV_PASSWORD: "pw", MCP_API_KEY: "mcp-secret", ALLOW_INSECURE_ASSET_URL: "1" });
 const { default: handler } = await import("../api/mcp.js");
 const { default: oauth } = await import("../api/oauth.js");
 const routes: Record<string, string> = { "/authorize": "authorize", "/token": "token", "/register": "register" };
@@ -112,6 +116,31 @@ r = await call("delete_release", { app_id: id, confirm: id }); assert(!r.err, r.
 console.log("delete ok:", r.text.replace(/\s+/g, " "));
 assert.equal(logins, 1, "session reused across calls");
 
+
+// ---- curation: real app tags / descriptions / spotlight ----
+r = await call("list_real_apps"); assert(!r.err, r.text);
+assert(r.data.length >= 20, `parsed ${r.data.length} built-ins`);
+const die = r.data.find((a: any) => a.id === "dieforwin");
+assert(die && die.featured && die.featured_badge === "MAJOR UPDATE" && die.tags.includes("FPS") && die.featured_colors.length === 3 && /^#[0-9A-F]{6}$/.test(die.featured_colors[0]), JSON.stringify(die));
+assert.equal(die.tab, "games");
+console.log("parsed", r.data.length, "built-in apps; featured:", r.data.filter((a: any) => a.featured).map((a: any) => a.id).join(","));
+
+r = await call("update_real_app", { app_id: "dieforwin", tags: ["FPS", "LAN", "Bots"], summary: "New summary", featured_headline: "Fresh headline", featured_colors: ["#111111", "#2A2A2A"] });
+assert(!r.err, r.text); assert.equal(r.data.now.summary, "New summary"); assert.deepEqual(r.data.now.tags, ["FPS", "LAN", "Bots"]); assert.equal(r.data.now.featured_badge, "MAJOR UPDATE", "untouched fields keep default");
+assert.equal(overrides.length, 1);
+r = await call("update_real_app", { app_id: "dieforwin", hidden: true }); assert(!r.err); assert.equal(overrides[0].summary, "New summary", "earlier edits kept"); assert.equal(overrides[0].hidden, true);
+r = await call("update_real_app", { app_id: "dieforwin", hidden: false, clear_fields: ["summary"] }); assert.equal(r.data.now.summary, die.summary, "cleared back to default");
+r = await call("update_real_app", { app_id: "nope-app", tags: ["x"] }); assert(r.err && /Unknown app/.test(r.text));
+r = await call("update_real_app", { app_id: "dieforwin", featured_colors: ["red", "blue"] }); assert(r.err);
+
+r = await call("set_spotlight", { tab: "games", items: [{ app_id: "jetstrike", badge: "NEW", headline: "Dogfight", colors: ["#0F172A", "#1E3A5F"] }, { app_id: "dieforwin" }] });
+assert(!r.err, r.text); assert.deepEqual(r.data.featured, ["jetstrike", "dieforwin"]);
+r = await call("list_real_apps", { only_featured: true });
+const feat = r.data.filter((a: any) => a.tab === "games").map((a: any) => a.id);
+assert.deepEqual(feat, ["jetstrike", "dieforwin"], "only the chosen games are featured, in order");
+assert(r.data.filter((a: any) => a.tab === "apps").length > 0, "apps tab spotlight untouched");
+r = await call("reset_real_app", { app_id: "jetstrike" }); assert(!r.err && r.data.had_overrides);
+console.log("curation ok");
 
 // ---- direct upload: get link -> PUT file -> upload_release with the public url ----
 r = await call("get_upload_url", { kind: "apk", filename_hint: "v3" });

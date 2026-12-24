@@ -56,6 +56,8 @@ object DeveloperServerClient {
 
     private const val API_BASE = "https://xcluice.vercel.app/api/play"
     private const val SUPABASE_REST_APPS_URL = "https://xcbqhpuvcjdmchbkrjsd.supabase.co/rest/v1/play_apps?select=*&order=updated_at.desc"
+    private const val SUPABASE_REST_OVERRIDES_URL = "https://xcbqhpuvcjdmchbkrjsd.supabase.co/rest/v1/play_overrides?select=*"
+    private const val OVERRIDES_CACHE_KEY = "cached_store_overrides_json"
     private const val SUPABASE_PUBLISHABLE_KEY = "sb_publishable_DDJhH8vB4roYrjrOxiigNQ_yfdqPhB4"
     private const val PREFS_NAME = "xcluice_play_dev_prefs"
     private const val CATALOG_CACHE_KEY = "cached_community_catalog_json"
@@ -316,11 +318,33 @@ object DeveloperServerClient {
             }
         } catch (_: Exception) {
         }
+        try {
+            val rawOv = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .getString(OVERRIDES_CACHE_KEY, null)
+            if (!rawOv.isNullOrBlank()) StoreCatalog.setOverrides(JSONArray(rawOv))
+        } catch (_: Exception) {
+        }
     }
 
-    private fun fetchDirectSupabaseCatalog(): JSONArray? {
+    private fun fetchDirectSupabaseCatalog(): JSONArray? = fetchSupabaseArray(SUPABASE_REST_APPS_URL)
+
+    /** Tiny public table of store-listing edits (tags, descriptions, spotlight...). Cached so the first paint already has them. */
+    private fun refreshOverrides(onChanged: () -> Unit) {
+        try {
+            val arr = fetchSupabaseArray(SUPABASE_REST_OVERRIDES_URL) ?: return
+            val text = arr.toString()
+            val prefs = appContext?.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val changed = prefs?.getString(OVERRIDES_CACHE_KEY, null) != text
+            prefs?.edit()?.putString(OVERRIDES_CACHE_KEY, text)?.apply()
+            StoreCatalog.setOverrides(arr)
+            if (changed) onChanged()
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun fetchSupabaseArray(urlStr: String): JSONArray? {
         return try {
-            val conn = (URL(SUPABASE_REST_APPS_URL).openConnection() as HttpURLConnection).apply {
+            val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
                 connectTimeout = 8000
                 readTimeout = 10000
@@ -341,6 +365,8 @@ object DeveloperServerClient {
     }
 
     fun fetchCommunityCatalog(onDone: (Boolean) -> Unit) {
+        executor.execute { refreshOverrides { mainHandler.post { onDone(true) } } }
+
         // One small conditional request covers every Xcluice release and any newly published Xcluice app
         StoreCatalog.syncManifestAsync(userInitiated = false) {
             mainHandler.post { onDone(true) }

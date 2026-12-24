@@ -1,6 +1,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import * as S from "./supabase.js";
+import * as R from "./real.js";
 
 const fileArg = z.object({
   url: z.string().optional().describe("The public_url returned by get_upload_url (after PUTting the file), or any https URL the server can download"),
@@ -237,6 +238,116 @@ export function buildServer() {
     await S.storageDelete([path]);
     return { deleted: name };
   }));
+
+  // ---------- Store curation: tags, descriptions, spotlight/featured cards, order, visibility ----------
+  const hexArg = z.string().describe("Colour as #RRGGBB");
+  const fieldNames = ["name", "summary", "category", "tab", "tags", "screenshot_urls", "icon_url", "sort_order", "featured", "featured_badge", "featured_headline", "featured_colors", "featured_order"] as const;
+
+  async function knownApp(id: string) {
+    if ((await R.builtins()).some((a) => a.id === id)) return true;
+    return !!(await S.rest("GET", `play_apps?id=eq.${encodeURIComponent(id)}&select=id`))?.length;
+  }
+  async function saveOverride(id: string, patch: Record<string, unknown>, clear: string[] = []) {
+    const cur = (await S.rest("GET", `play_overrides?app_id=eq.${encodeURIComponent(id)}&select=*`))?.[0] ?? { app_id: id };
+    const row: Record<string, unknown> = { ...cur, ...patch, app_id: id, updated_at: new Date().toISOString() };
+    for (const f of clear) { if (f === "hidden") row.hidden = false; else row[f] = null; }
+    return (await S.rest("POST", "play_overrides?on_conflict=app_id", row, "resolution=merge-duplicates,return=representation"))[0];
+  }
+  const colorsOk = (c?: string[]) => { if (c && (c.length < 2 || c.length > 3 || !c.every((x) => R.HEX.test(x)))) throw new Error("featured_colors needs 2 or 3 colours like #16222A"); return c?.map(R.normHex); };
+
+  s.registerTool("list_real_apps", {
+    title: "List store apps as users see them",
+    description:
+      "Every app in Xcluice Play with its effective tags, description, category, tab, and spotlight/featured card settings. " +
+      "Built-in (real) apps come from the app's source; your overrides are merged on top. Community apps are included with include_community.",
+    inputSchema: { include_community: z.boolean().optional(), only_featured: z.boolean().optional() },
+    annotations: { readOnlyHint: true },
+  }, ({ include_community, only_featured }) => run(async () => {
+    const [base, ov] = await Promise.all([R.builtins(), R.getOverrides()]);
+    const byId = new Map(ov.map((o) => [o.app_id, o]));
+    let list: any[] = base.map((b) => ({ source: "built-in", ...R.effective(b, byId.get(b.id)) }));
+    if (include_community) {
+      const rows = await S.rest("GET", "play_apps?select=id,name,tab,category,summary,tags&order=updated_at.desc");
+      list.push(...rows.map((r: any) => ({ source: "community", ...R.effective({ id: r.id, name: r.name, tab: r.tab, category: r.category, summary: r.summary, tags: r.tags ?? [], featured: false }, byId.get(r.id)) })));
+    }
+    if (only_featured) list = list.filter((a) => a.featured && !a.hidden).sort((x, y) => (x.featured_order ?? 999) - (y.featured_order ?? 999));
+    return list;
+  }));
+
+  s.registerTool("update_real_app", {
+    title: "Edit an app's store listing",
+    description:
+      "Change how an app appears in Xcluice Play without releasing a new APK: tags, description (summary), name, category, tab, screenshots, icon, " +
+      "sort position, hide/show, and its spotlight/featured card (badge text, headline, gradient colours, order). Works for built-in and community apps. " +
+      "Only fields you pass change; use clear_fields to go back to the app's default for a field. The app picks changes up on its next refresh.",
+    inputSchema: {
+      app_id: idArg,
+      name: z.string().max(60).optional(), summary: z.string().max(400).optional(),
+      category: z.string().max(40).optional(), tab: z.enum(["apps", "games"]).optional(),
+      tags: z.array(z.string().max(30)).max(8).optional(),
+      screenshot_urls: z.array(z.string().url()).max(8).optional(), icon_url: z.string().url().optional(),
+      hidden: z.boolean().optional().describe("Hide the app from the store."),
+      sort_order: z.number().int().min(0).max(999).optional().describe("Lower comes first in lists. Default position is 1000."),
+      featured: z.boolean().optional().describe("Show in Spotlight Releases (apps) / Featured Xcluice Games (games)."),
+      featured_badge: z.string().max(40).optional().describe("Small caps label on the card, e.g. MAJOR UPDATE"),
+      featured_headline: z.string().max(80).optional().describe("Headline on the card"),
+      featured_colors: z.array(hexArg).min(2).max(3).optional().describe("Card gradient, 2 or 3 colours"),
+      featured_order: z.number().int().min(0).max(99).optional().describe("Position among featured cards, lowest first."),
+      clear_fields: z.array(z.enum([...fieldNames, "hidden"])).optional(),
+    },
+  }, ({ app_id, clear_fields, ...f }) => run(async () => {
+    if (!(await knownApp(app_id))) throw new Error(`Unknown app "${app_id}". Use list_real_apps to see ids.`);
+    const patch: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(f)) if (v !== undefined) patch[k] = k === "featured_colors" ? colorsOk(v as string[]) : v;
+    if (!Object.keys(patch).length && !clear_fields?.length) throw new Error("Nothing to change.");
+    const row = await saveOverride(app_id, patch, clear_fields ?? []);
+    const base = (await R.builtins()).find((b) => b.id === app_id);
+    return { saved: Object.keys(patch).concat((clear_fields ?? []).map((c) => `cleared ${c}`)), now: base ? R.effective(base, row) : row };
+  }));
+
+  s.registerTool("set_spotlight", {
+    title: "Set the spotlight / featured cards",
+    description:
+      "Replace the featured cards for one tab in one go. Items are shown in the order given; every other app on that tab stops being featured. " +
+      "apps tab = Spotlight Releases, games tab = Featured Xcluice Games. Each item may set its badge, headline and 2-3 gradient colours.",
+    inputSchema: {
+      tab: z.enum(["apps", "games"]),
+      items: z.array(z.object({
+        app_id: idArg, badge: z.string().max(40).optional(), headline: z.string().max(80).optional(), colors: z.array(hexArg).min(2).max(3).optional(),
+      })).max(10),
+    },
+  }, ({ tab, items }) => run(async () => {
+    const [base, ov] = await Promise.all([R.builtins(), R.getOverrides()]);
+    const byId = new Map(ov.map((o) => [o.app_id, o]));
+    for (const it of items) { if (!(await knownApp(it.app_id))) throw new Error(`Unknown app "${it.app_id}"`); colorsOk(it.colors); }
+    const keep = new Set(items.map((i) => i.app_id));
+    const unfeatured: string[] = [];
+    for (const b of base) {
+      const e = R.effective(b, byId.get(b.id));
+      if (e.tab === tab && e.featured && !keep.has(b.id)) { await saveOverride(b.id, { featured: false }); unfeatured.push(b.id); }
+    }
+    for (const [i, it] of items.entries()) {
+      await saveOverride(it.app_id, {
+        featured: true, featured_order: i,
+        ...(it.badge !== undefined ? { featured_badge: it.badge } : {}), ...(it.headline !== undefined ? { featured_headline: it.headline } : {}),
+        ...(it.colors ? { featured_colors: colorsOk(it.colors) } : {}),
+      });
+    }
+    return { tab, featured: items.map((i) => i.app_id), unfeatured };
+  }));
+
+  s.registerTool("reset_real_app", {
+    title: "Undo all edits for an app", description: "Delete every store-listing override for an app so it goes back to its defaults.",
+    inputSchema: { app_id: idArg }, annotations: { destructiveHint: true },
+  }, ({ app_id }) => run(async () => {
+    const rows = await S.rest("DELETE", `play_overrides?app_id=eq.${encodeURIComponent(app_id)}`);
+    return { reset: app_id, had_overrides: !!rows?.length };
+  }));
+
+  s.registerTool("list_overrides", {
+    title: "List store-listing edits", description: "Raw list of every override currently applied on top of the app defaults.",
+    inputSchema: {}, annotations: { readOnlyHint: true },
+  }, () => run(async () => R.getOverrides()));
 
   return s;
 }

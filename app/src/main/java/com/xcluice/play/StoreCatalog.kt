@@ -366,7 +366,90 @@ object StoreCatalog {
     val communityApps = CopyOnWriteArrayList<StoreApp>()
     val discoveredApps = CopyOnWriteArrayList<StoreApp>()
 
-    fun allApps(): List<StoreApp> = communityApps.toList() + discoveredApps.toList() + APPS
+    // ---- Remote store-listing overrides (tags, descriptions, spotlight cards, order, hiding) ----
+    // Managed from the Xcluice Play developer MCP; read from the small public play_overrides table.
+    data class AppOverride(
+        val appId: String,
+        val name: String?, val summary: String?, val category: String?, val tab: String?,
+        val tags: List<String>?, val screenshots: List<String>?, val iconUrl: String?,
+        val hidden: Boolean, val sortOrder: Int?,
+        val featured: Boolean?, val badge: String?, val headline: String?, val colors: IntArray?, val featuredOrder: Int?
+    )
+
+    @Volatile
+    private var overrides: Map<String, AppOverride> = emptyMap()
+
+    private fun JSONObject.optStr(key: String): String? =
+        if (isNull(key)) null else optString(key, "").takeIf { it.isNotBlank() }
+
+    private fun JSONObject.optIntOrNull(key: String): Int? = if (isNull(key)) null else optInt(key)
+
+    private fun JSONObject.optStrList(key: String): List<String>? {
+        val a = optJSONArray(key) ?: return null
+        return (0 until a.length()).map { a.optString(it, "") }.filter { it.isNotBlank() }
+    }
+
+    private fun parseHexColor(hex: String): Int? = try {
+        (0xFF000000L or java.lang.Long.parseLong(hex.trim().removePrefix("#"), 16)).toInt()
+    } catch (_: Exception) {
+        null
+    }
+
+    fun setOverrides(arr: JSONArray) {
+        val map = HashMap<String, AppOverride>()
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val id = o.optString("app_id", "")
+            if (id.isBlank()) continue
+            val colors = o.optStrList("featured_colors")?.mapNotNull { parseHexColor(it) }?.takeIf { it.size >= 2 }?.toIntArray()
+            map[id] = AppOverride(
+                appId = id,
+                name = o.optStr("name"), summary = o.optStr("summary"), category = o.optStr("category"),
+                tab = o.optStr("tab")?.takeIf { it == "apps" || it == "games" },
+                tags = o.optStrList("tags"), screenshots = o.optStrList("screenshot_urls"), iconUrl = o.optStr("icon_url"),
+                hidden = o.optBoolean("hidden", false), sortOrder = o.optIntOrNull("sort_order"),
+                featured = if (o.isNull("featured")) null else o.optBoolean("featured"),
+                badge = o.optStr("featured_badge"), headline = o.optStr("featured_headline"),
+                colors = colors, featuredOrder = o.optIntOrNull("featured_order")
+            )
+        }
+        overrides = map
+    }
+
+    private fun applyOverride(app: StoreApp, o: AppOverride): StoreApp {
+        val featured = o.featured ?: app.featured
+        return app.copy(
+            name = o.name ?: app.name,
+            summary = o.summary ?: app.summary,
+            category = o.category ?: app.category,
+            tab = o.tab ?: app.tab,
+            tags = o.tags?.takeIf { it.isNotEmpty() } ?: app.tags,
+            defaultScreenshots = o.screenshots?.takeIf { it.isNotEmpty() } ?: app.defaultScreenshots,
+            remoteIconUrl = o.iconUrl ?: app.remoteIconUrl,
+            featured = featured,
+            featuredBadge = o.badge ?: app.featuredBadge.ifBlank { if (featured) "FEATURED" else "" },
+            featuredHeadline = o.headline ?: app.featuredHeadline.ifBlank { if (featured) (o.name ?: app.name) else "" },
+            featuredColors = o.colors ?: app.featuredColors
+        )
+    }
+
+    private fun withOverrides(list: List<StoreApp>): List<StoreApp> {
+        val ov = overrides
+        if (ov.isEmpty()) return list
+        return list
+            .filter { ov[it.id]?.hidden != true }
+            .map { app -> ov[app.id]?.let { applyOverride(app, it) } ?: app }
+            .sortedBy { ov[it.id]?.sortOrder ?: 1000 }
+    }
+
+    fun allApps(): List<StoreApp> = withOverrides(communityApps.toList() + discoveredApps.toList() + APPS)
+
+    /** Developer-uploaded apps with overrides applied (used by the "Developer Releases" shelf). */
+    fun communityShelf(): List<StoreApp> = withOverrides(communityApps.toList())
+
+    /** Spotlight / featured cards for a tab, in the order set from the MCP. */
+    fun featuredApps(tab: String): List<StoreApp> =
+        allApps().filter { it.featured && it.tab == tab }.sortedBy { overrides[it.id]?.featuredOrder ?: 500 }
 
     fun setCommunityApps(items: List<Pair<StoreApp, LiveReleaseInfo>>) {
         communityApps.clear()

@@ -2289,26 +2289,28 @@ class MainActivity : Activity() {
         var animIdx = 0
         val all = StoreCatalog.allApps()
 
-        val featured = StoreCatalog.APPS.filter { it.featured && it.tab == primaryTab }
-        contentContainer.addView(sectionHeader(
-            if (primaryTab == "games") "Featured Xcluice Games" else "Spotlight Releases",
-            "Swipe"
-        ))
-        val heroScroll = HorizontalScrollView(this).apply {
-            isHorizontalScrollBarEnabled = false
-            setPadding(0, 0, 0, dp(18))
+        val featured = StoreCatalog.featuredApps(primaryTab)
+        if (featured.isNotEmpty()) {
+            contentContainer.addView(sectionHeader(
+                if (primaryTab == "games") "Featured Xcluice Games" else "Spotlight Releases",
+                "Swipe"
+            ))
+            val heroScroll = HorizontalScrollView(this).apply {
+                isHorizontalScrollBarEnabled = false
+                setPadding(0, 0, 0, dp(18))
+            }
+            val heroRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            featured.forEach { app ->
+                val card = buildSpotlightHeroCard(app)
+                if (animate) animateCardEnter(card, animIdx++)
+                heroRow.addView(card)
+            }
+            heroScroll.addView(heroRow)
+            contentContainer.addView(heroScroll)
         }
-        val heroRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        featured.forEach { app ->
-            val card = buildSpotlightHeroCard(app)
-            if (animate) animateCardEnter(card, animIdx++)
-            heroRow.addView(card)
-        }
-        heroScroll.addView(heroRow)
-        contentContainer.addView(heroScroll)
 
         // Community Developer Releases Shelf (appears live whenever any developer uploads an app!)
-        val community = StoreCatalog.communityApps.filter { it.tab == primaryTab }
+        val community = StoreCatalog.communityShelf().filter { it.tab == primaryTab }
         if (community.isNotEmpty()) {
             contentContainer.addView(sectionHeader(
                 "Developer Releases",
