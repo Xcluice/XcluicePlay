@@ -255,6 +255,11 @@ object ApkInstaller {
             val installer = context.packageManager.packageInstaller
             val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL).apply {
                 setSize(apkFile.length())
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    // Lets Android finish updates in the background without a prompt when it allows it;
+                    // otherwise it still asks, as before.
+                    setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED)
+                }
             }
             val sessionId = installer.createSession(params)
             val session = installer.openSession(sessionId)
@@ -284,6 +289,7 @@ object ApkInstaller {
                 }
                 val pendingIntent = PendingIntent.getBroadcast(context, sessionId, callbackIntent, flags)
                 session.commit(pendingIntent.intentSender)
+                PendingInstalls.onSessionCommitted(appId, sessionId)
             } catch (t: Exception) {
                 try { session.abandon() } catch (_: Exception) {}
                 throw t

@@ -52,7 +52,7 @@ jobs:
           APK=$(ls app/build/outputs/apk/release/*.apk | head -n 1)
           ls -lh "$APK"
           cp "$APK" XcluicePlay-release.apk
-          NEW_TAG="${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.9.0' }}"
+          NEW_TAG="${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.9.1' }}"
 
           PREV_TAG=$(curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" \
             "https://api.github.com/repos/${{ github.repository }}/releases/latest" \
@@ -76,12 +76,13 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.9.0' }}
-          name: Xcluice Play ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.9.0' }}
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.9.1' }}
+          name: Xcluice Play ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.9.1' }}
           fail_on_unmatched_files: false
           body: |
-            - Developer apps now get .xpatch smart updates too: a release published with a delta-manifest.json + patch downloads only the difference (falls back to the automatic range-based update, then to a full download)
-            - Kept all v1.8.9 features (remote store listings and spotlight cards) and v1.8.8 fixes
+            - Fixed "Opening Android package installer..." getting stuck when a download finishes while you are away from the app: the installer now opens as soon as you come back, and an install that never started resets itself so you can tap Install again
+            - On Android 12+, updates can finish in the background without a prompt when the system allows it
+            - Kept all v1.9.0 features (developer-app smart updates, remote store listings)
           files: |
             XcluicePlay-release.apk
             XcluicePlay-delta.xpatch

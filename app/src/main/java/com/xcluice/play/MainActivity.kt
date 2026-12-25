@@ -212,8 +212,20 @@ class MainActivity : Activity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        PendingInstalls.appInForeground = true
+    }
+
+    override fun onStop() {
+        PendingInstalls.appInForeground = false
+        super.onStop()
+    }
+
     override fun onResume() {
         super.onResume()
+        // Open any installer screen that was blocked while we were in the background and clear stuck installs
+        PendingInstalls.resume(this)
         updateRealUpdateBadges()
         renderContent(animate = false)
         activeDetailApp?.let { renderDetailOverlay(it) }
